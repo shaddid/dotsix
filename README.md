@@ -1,7 +1,7 @@
 # dotsix
 
 Working codebase for the GTA VI multiplayer framework described in
-`../GTA6/docs/multiplayer-framework-consolidated-plan.md` (v0.3, with
+`docs/multiplayer-framework-consolidated-plan.md` (v0.3, with
 decision records DR-001 and DR-002 in Appendix A).
 
 Nothing here touches the game. Per the plan, the engine-independent core is

@@ -1,2 +1,6 @@
 /target
 **/*.rs.bk
+
+# Local tool data
+.serena/
+.codegraph/
