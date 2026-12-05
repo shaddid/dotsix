@@ -11,9 +11,11 @@
 //! - [`seq`]: wrapping packet sequence numbers (section 9.2)
 //! - [`ghost`]: per-connection ghost indices (section 6.1)
 //! - [`quant`]: position, velocity, and orientation quantization (section 9.4)
+//! - [`msg`]: spawn, despawn, state, and acknowledgment messages (sections 6.3, 9.2)
 
 pub mod bitstream;
 pub mod ghost;
 pub mod ids;
+pub mod msg;
 pub mod quant;
 pub mod seq;

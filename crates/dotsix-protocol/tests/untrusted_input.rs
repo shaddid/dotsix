@@ -1,10 +1,14 @@
 //! Decoders must never panic on arbitrary bytes (plan section 12.2, DR-001).
 //!
-//! This is a stable-toolchain stand-in for coverage-guided fuzzing, which will
-//! be added with `cargo-fuzz` once the message formats exist.
+//! This is a stable-toolchain stand-in for coverage-guided fuzzing with
+//! `cargo-fuzz`, which is still to be added.
 
 use dotsix_protocol::bitstream::BitReader;
 use dotsix_protocol::ghost::{GhostIndex, index_bits};
+use dotsix_protocol::ids::WorldSessionEpoch;
+use dotsix_protocol::msg::{
+    ClientLifecycle, ServerLifecycle, StateAck, StatePacket, WireConfig, WireMessage,
+};
 use dotsix_protocol::quant::{AxisQuantizer, PositionProfile, QuatCodec, VelocityCodec};
 
 struct Rng(u64);
@@ -58,4 +62,46 @@ fn decoders_survive_random_bytes() {
             }
         }
     }
+}
+
+/// Decodes `bytes` as `M`. Anything that decodes must encode again, and the
+/// result must decode to the same message, so a client or server can relay
+/// whatever it accepts. With `exact`, for messages without quantized
+/// rotations, the bytes must also match: the encoding is canonical.
+fn check_reencodes<M: WireMessage + std::fmt::Debug>(
+    bytes: &[u8],
+    config: &WireConfig,
+    exact: bool,
+) -> bool {
+    let Ok(message) = M::from_bytes(bytes, config) else {
+        return false;
+    };
+    let encoded = message
+        .to_bytes(config)
+        .unwrap_or_else(|error| panic!("decoded {message:?} but cannot re-encode: {error}"));
+    if let Err(error) = M::from_bytes(&encoded, config) {
+        panic!("re-encoding of {message:?} does not decode: {error}");
+    }
+    if exact {
+        assert_eq!(encoded, bytes, "{message:?} has two encodings");
+    }
+    true
+}
+
+#[test]
+fn message_decoders_survive_random_bytes() {
+    let mut rng = Rng(0xD07_5EED);
+    let config = WireConfig::provisional(WorldSessionEpoch(1), 64);
+    let mut accepted = [0u32; 4];
+
+    for _ in 0..200_000 {
+        let len = (rng.next_u64() % 40) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+        accepted[0] += u32::from(check_reencodes::<ServerLifecycle>(&bytes, &config, false));
+        accepted[1] += u32::from(check_reencodes::<ClientLifecycle>(&bytes, &config, true));
+        accepted[2] += u32::from(check_reencodes::<StatePacket>(&bytes, &config, false));
+        accepted[3] += u32::from(check_reencodes::<StateAck>(&bytes, &config, true));
+    }
+    // Random input should sometimes be valid, or the test exercises little.
+    assert!(accepted.iter().all(|&count| count > 0), "{accepted:?}");
 }

@@ -10,6 +10,14 @@ pub fn seq_newer(a: u16, b: u16) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000
 }
 
+/// Places `seq` at the 64-bit value nearest `reference` that has the same low
+/// 16 bits. Returns `None` if that value would be negative.
+pub fn nearest_extended(reference: u64, seq: u16) -> Option<u64> {
+    let distance = i64::from(seq.wrapping_sub(reference as u16) as i16);
+    let extended = i64::try_from(reference).ok()?.checked_add(distance)?;
+    u64::try_from(extended).ok()
+}
+
 /// Turns wrapping 16-bit sequence numbers into monotonic 64-bit ones.
 ///
 /// Each incoming number is placed at the value nearest the highest number seen
@@ -33,9 +41,7 @@ impl SeqExtender {
             self.highest = Some(u64::from(seq));
             return Some(u64::from(seq));
         };
-        let distance = i64::from(seq.wrapping_sub(highest as u16) as i16);
-        let extended = i64::try_from(highest).ok()?.checked_add(distance)?;
-        let extended = u64::try_from(extended).ok()?;
+        let extended = nearest_extended(highest, seq)?;
         if extended > highest {
             self.highest = Some(extended);
         }
@@ -80,6 +86,14 @@ mod tests {
         for true_seq in 0u64..300_000 {
             assert_eq!(extender.extend(true_seq as u16), Some(true_seq));
         }
+    }
+
+    #[test]
+    fn nearest_extended_picks_closest_wrap() {
+        assert_eq!(nearest_extended(65_535, 1), Some(65_537));
+        assert_eq!(nearest_extended(65_537, 65_535), Some(65_535));
+        assert_eq!(nearest_extended(200_000, 200_000u64 as u16), Some(200_000));
+        assert_eq!(nearest_extended(3, 65_000), None);
     }
 
     #[test]
