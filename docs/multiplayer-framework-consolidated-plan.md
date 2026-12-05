@@ -97,7 +97,7 @@ These are design inputs. GTA VI-specific parameters still come from measurement.
 | Decision | Direction |
 |---|---|
 | Primary architecture | One world process per server, using all cores; replication and simulation have separate internal interfaces. Regional multi-process simulation is a later option, not a prerequisite for 2,048 players. |
-| Server concurrency | One logical writer for world state per tick; network I/O, relevance, prioritization, serialization, and scripts run in parallel against immutable tick views (section 4.1). |
+| Server concurrency | One logical writer for world state per tick; network I/O, relevance, prioritization, serialization, and scripts run in parallel against immutable tick views (section 4.1). See [DR-003](#dr-003-server-tick-pipeline-and-concurrency). |
 | Implementation languages | Rust for the server core, the shared protocol codec, the bot load generator, the client networking core, and the adapter logic; a minimal C++ shim, wrapped by Rust, only where the engine's C++ conventions require it. The reasons are memory safety on untrusted input and compiler-checked concurrency, not raw speed. See [DR-001](#dr-001-implementation-languages-and-code-layout). |
 | Authority | The server owns existence, permissions, accepted state, and durable outcomes. Client-simulated state has explicitly limited validation. |
 | Sync tracks | Framework-defined Track A first; validated, build-specific native Track B where it improves fidelity. Neither is assumed available before adapter proof. |
@@ -180,7 +180,7 @@ Default tick rate is 30 Hz. It is a per-server setting; 20 Hz is a candidate for
 | 6. Prioritize and encode | Worker pool, partitioned by client | Pick what fits the budget; encode deltas through the shared encoding cache | Updates actually sent |
 | 7. Send | Network I/O pool | Frame, encrypt, batch, pace | Outbound packets |
 
-Phases 4–7 of tick N overlap phases 1–3 of tick N+1. Only phases 2–3 are serial. They must stay proportional to changes, not to population, and use at most about 25% of the tick at design load. That ceiling is a target to measure, not a fact.
+Phases 4–7 of tick N overlap phases 1–3 of tick N+1 ([DR-003](#dr-003-server-tick-pipeline-and-concurrency) records how). Only phases 2–3 are serial. They must stay proportional to changes, not to population, and use at most about 25% of the tick at design load. That ceiling is a target to measure, not a fact.
 
 Rules:
 
@@ -192,7 +192,7 @@ Rules:
 ### 4.2 Data layout and memory
 
 - Hot components are stored column-wise per component type and indexed by a dense internal slot. A table maps the 64-bit entity reference to its slot. Each phase scans only the columns it needs.
-- **Shared history, per-client revision numbers.** Each entity keeps a bounded ring of recent component revisions. Per ghost, a client stores only the last revision it acknowledged as usable. A delta is computed from the history entry at that revision to the current state, and clients that acknowledged the same revision share the encoded bytes (section 9.3). Per-client memory is then proportional to relevant entities × a few integers, not × component size. If the acknowledged revision has left the ring, the client gets full state (section 9.2).
+- **Shared history, per-client revision numbers.** *(Amended by [DR-003](#dr-003-server-tick-pipeline-and-concurrency): the view stores a last-changed tick per field group instead of a ring of past values, and a history ring returns only if value-relative coding is adopted.)* Each entity keeps a bounded ring of recent component revisions. Per ghost, a client stores only the last revision it acknowledged as usable. A delta is computed from the history entry at that revision to the current state, and clients that acknowledged the same revision share the encoded bytes (section 9.3). Per-client memory is then proportional to relevant entities × a few integers, not × component size. If the acknowledged revision has left the ring, the client gets full state (section 9.2).
 - Steady state does no heap allocation per packet or per entity update: per-tick arenas, pooled buffers, fixed-capacity queues.
 - Every structure that grows with players, entities, subscriptions, or resources has a declared memory budget (section 10.1) and is reported by the server.
 
@@ -951,7 +951,7 @@ Do not commit to release dates or population claims until engine feasibility and
 1. Record retail PC availability/integration assumptions and supported build fingerprint requirements; no executable porting work is implied. Obtain a legal and policy review of the project's position (section 21).
 2. Define adapter capability probes, including entity pool limits and per-entity frame cost, and capture a two-client player/vehicle lifecycle experiment.
 3. Specify entity references, ghost indices, lifecycle/subscription revisions, authority epochs, and relationship invariants in executable protocol schemas.
-4. Run the DR-001 spike (Appendix A): a Rust client DLL wrapping a minimal C++ shim, decoder fuzzing, and the pipeline skeleton at 2,048 synthetic clients. Write the tick pipeline decision record (section 4.1), and build the pipeline skeleton with per-phase metrics before any gameplay features.
+4. Run the DR-001 spike (Appendix A): a Rust client DLL wrapping a minimal C++ shim, decoder fuzzing, and the pipeline skeleton at 2,048 synthetic clients. Write the tick pipeline decision record (section 4.1; proposed as DR-003), and build the pipeline skeleton with per-phase metrics before any gameplay features.
 5. Build a transport-independent loopback/fault harness with delayed, duplicated, reordered, and lost messages.
 6. Build the headless bot load generator and nightly budget checks (section 19.2) alongside the fault harness, so scale regressions are visible from the first replication code.
 7. Benchmark secure transport candidates against state/lifecycle/event separation, packets per second per core, batched I/O, relay compatibility, and bandwidth accounting.
@@ -1160,3 +1160,127 @@ Rust makes those choices safer to implement; it doesn't make them for you. Choos
 The results set the per-resource budgets in section 10.1.
 
 **Fallback.** If Luau cannot meet the budgets or cannot be embedded reliably, switch to stock Lua 5.4. Use count hooks for time budgets, custom environments for sandboxing, and the same host API. Gameplay scripts then port with small changes, mostly removing type annotations.
+
+### DR-003: Server tick pipeline and concurrency
+
+| Field | Value |
+|---|---|
+| Status | Accepted (project decision, 2026-12-06); skeleton results below, F2 confirmation pending |
+| Date | 2026-12-06 |
+| Decides | How the section 4.1 pipeline is built: threads, how tick views are published, how phases hand off work, the order of the Apply phase, how deltas find their baseline, and what happens on overrun |
+| Validation gate | Pipeline skeleton at 2,048 synthetic clients (DR-001 spike item 3, backlog item 4); confirmed by the F2 scale track |
+
+**Context.** Section 4.1 fixes the shape of the pipeline: one logical writer, an immutable view sealed each tick, parallel readers, and only Apply and Seal serial. It does not say how a view is published without copying the world, which threads run which phases, how phases of consecutive ticks overlap without locks, or how the encoder finds the state a client has acknowledged. Those choices are hard to change once scripts and gameplay code depend on them, so they are recorded here before the skeleton is built.
+
+The forces:
+
+- **Serial work must scale with changes, not population** (invariants 9 and 10). Apply and Seal get at most about 25% of the tick at design load, which is about 8.3 ms at 30 Hz.
+- **Parallel phases take no locks on world state** (section 4.1), and DR-001 wants that enforced by the compiler.
+- **Framework CPU is at most 50 µs per player per tick** in total, about 100 ms of CPU per tick at 2,048 players, so roughly 3 of 32 hardware threads (section 10.1).
+- **No steady-state heap allocation** per packet or per entity update (section 4.2).
+- **The same binary** serves 32 players on 2 vCPUs and 2,048 players on 32 threads.
+- **The transport is still open** (section 9.1), so the pipeline must not depend on a particular transport's threading model.
+
+**Decision.**
+
+*1. Threads.* Four kinds of thread, each pool sized from the host and overridable in configuration:
+
+| Thread | Count (default) | Runs | Never does |
+|---|---|---|---|
+| World writer | 1 | Tick timer, phase 2 Apply, phase 3 Seal, synchronous script hooks under a hard budget | Socket I/O, encoding, database calls, waiting on other phases |
+| Network I/O | 1 per 4 cores, at least 1, at most 8 | Phase 1 Ingest and phase 7 Send for the connections it owns; batched system calls (section 9.6) | Touching world state |
+| Script workers | Configured share of cores, at least 1 | Phase 4: Luau VMs, each pinned to one worker and moved between workers only between ticks | Touching world state except through the sealed view and command buffers |
+| Compute pool (`rayon`) | Remaining cores, at least 1 | Phases 5 and 6, partitioned by client | Blocking |
+
+A connection belongs to one I/O thread for its lifetime. If the chosen transport needs an async runtime, that runtime lives only on the I/O threads; with a sans-I/O library such as `quinn-proto`, the I/O threads drive it directly. On a 2-vCPU host the pools oversubscribe the cores and the operating system schedules them; the phase structure does not change.
+
+*2. Tick views.* Seal publishes an `Arc<TickView>`: dense component columns (section 4.2), the tick's dirty set, the spatial index changes, and for every entity a **last-changed tick per field group** (for example motion, appearance, vehicle state). Readers hold the `Arc` for as long as they need the view. Because `TickView` has no interior mutability, the compiler rules out writes from parallel phases.
+
+Views come from a pool of three buffers: one being read by tick N's parallel phases, one being sealed for tick N+1, and one spare. A buffer returns to the pool when its last `Arc` is dropped. Seal brings a recycled buffer up to date by copying only the rows named in the dirty sets of the ticks it missed, so Seal is proportional to changes. If no buffer is free because a reader still holds an old view, Seal allocates a fourth buffer and records an overrun. That is a bounded fallback, never a wait.
+
+*3. Deltas and baselines (amends section 4.2).* Per ghost, the server records the newest tick the client has acknowledged as usable. A state entry for that ghost carries every field group whose last-changed tick is newer than the acknowledged tick, with full quantized values, and omits the rest. The client applies an entry only if it is newer than the state it holds (section 6.1). Since the client acknowledges only state it has applied, the fields omitted from an entry are already correct on the client (invariant 5). A lost packet needs no retransmission: the acknowledged tick does not advance, so the next entry carries the same fields again with newer values. After a spawn, the acknowledged tick is the tick of the spawn record's initial state.
+
+This makes the shared ring of past values in section 4.2 unnecessary: the encoder needs only which fields changed since the client's baseline, not their old values. The encoded form of an entity depends only on (entity, field mask, precision tier), so the shared encoding cache (section 9.3) holds at most 2^g variants per entity per tick for g field groups. A history ring returns only if coding values relative to the baseline, such as small position offsets, proves worthwhile in the section 9.5 measurements.
+
+Per client, the server keeps a bounded window of sent packets, each listing its tick and the ghosts it carried. When a packet is acknowledged, each of those ghosts advances its acknowledged tick. Packets older than the window count as lost. With a 64-packet window and 255 entries per packet this is about 32 KB per client, within the 1 MB budget.
+
+*4. Handoffs between phases.* Every handoff is a bounded, lock-free queue of batches, and every batch is tagged with the tick that produced it:
+
+| From → to | Carries | When full |
+|---|---|---|
+| I/O → writer | Validated world proposals: movement samples, gameplay commands, creation requests | Ingest drops the newest optional proposals for that connection and counts them; lifecycle and authority traffic has reserved capacity (section 17.2) |
+| I/O → client slot | Replication traffic: state acknowledgments, spawn readiness, despawn acknowledgments | Bounded per client; overflow disconnects the client, because a well-behaved client cannot overflow it |
+| Scripts → writer | One command buffer per resource per tick | Over-budget resources are stopped by the DR-002 rules; the queue is sized for the configured resource count |
+| Compute → I/O | Encoded datagrams per connection | Encoding for that connection skips the tick and records a deadline miss |
+
+Each client's replication state (ghost allocator, acknowledged ticks, sent-packet window, priority accumulators, relevant set) lives in a client slot that phase 5 and 6 workers borrow mutably, one slot per task. Client slots are never shared between tasks, so no locks are needed.
+
+*5. Apply order.* Apply drains its inputs in a fixed order, and changes later in the order see the results of earlier ones:
+
+1. Authority commits and lease expiry (section 7.3), so proposals are checked against current epochs.
+2. Client proposals, grouped by entity, in the order they arrived on each connection.
+3. Script command buffers, ordered by source tick, then resource load order, then command sequence.
+4. Completions of asynchronous work: persistence outcomes and finished host calls.
+5. Destruction and despawn, last, so nothing earlier in the same Apply can refer to an entity that has already gone.
+
+*6. Overlap and overrun.* Tick N+1's Apply and Seal run while tick N's scripts, relevance, encoding, and sending are still in progress. When a stage finishes tick N and both N+1 and N+2 are already sealed, it skips to N+2 and counts a deadline miss. Relevance and encoding may skip, because state is always superseded. Scripts never skip: a late command buffer is applied at the next Apply, ordered by its source tick. If the writer itself overruns, the next tick starts at once without trying to catch up: the server does not integrate physics, so a skipped tick number simulates nothing. Repeated overruns trigger the section 17.2 overload policy. Time dilation stays excluded.
+
+*7. Storage, memory, and metrics.* The world store is a small purpose-built column store, not a general ECS crate. Per-tick scratch memory uses arenas reset at the tick boundary; datagrams and command buffers come from pools. Each phase records its time per tick in a fixed-size histogram, together with queue depths, overruns, deadline misses, and per-client encode time, which are the section 17.1 metrics.
+
+**Alternatives considered.**
+
+| Alternative | For | Against | Outcome |
+|---|---|---|---|
+| Single-threaded world loop | Simplest; no concurrency bugs | Cannot reach 2,048 players; section 4.1 rejects it | Rejected |
+| Shared world behind a read-write lock | Easy to start with | Writer starvation and contention at scale; breaks the no-locks rule | Rejected |
+| Async tasks per client on `tokio` for every phase | One runtime; familiar | Per-task scheduling overhead, poor cache locality for column scans, and CPU budgets that are hard to attribute | Rejected for CPU phases; allowed on I/O threads if the transport needs it |
+| General ECS (`bevy_ecs`, `hecs`) as the world store | Mature storage and schedulers; `bevy_ecs` already tracks change ticks | No immutable snapshot that outlives the tick, so phases of consecutive ticks cannot overlap; less control over Seal cost | Rejected for the world store; may be reused in the stand-in client (backlog item 11) |
+| Persistent data structures (for example `im`) for views | Structural sharing makes snapshots cheap | Pointer chasing and allocation on every change; slow column scans | Rejected for hot components; may suit large, rarely changing script state |
+| Actors per entity or per region | Natural isolation | Message overhead on every interaction and hard cross-actor ordering; regions are deferred (section 17.3) | Rejected |
+| Per-entity history ring for deltas (section 4.2 as drafted) | Allows value-relative coding | Copies values every tick and needs memory per revision; field-mask entries don't need old values | Replaced by last-changed ticks; returns only with value-relative coding |
+
+**Consequences and rules.**
+
+- Scripts see world changes one tick late, as section 4.1 already states. Synchronous hooks run on the writer with a restricted API and a hard budget.
+- The baseline is per ghost and implicit. `StatePacket.baseline` was removed from `dotsix-protocol` with the skeleton; absent fields mean "unchanged since your acknowledged state of this entity".
+- A view held too long costs memory, not correctness. Holding one is a measured overrun, so a slow phase shows up in metrics instead of blocking the writer.
+- Phase 2 can later be split across independent spatial partitions inside the process (section 4.1), because Apply's order is defined per entity group, not globally.
+- The world store and view types are server-internal. The script host and the replication layer see only `TickView` reads and command buffers, so the store can change without changing the SDK.
+
+**What this decision does not claim.** It does not show that 2,048 players fit in the budgets. It records a design whose serial cost should scale with changes, and the skeleton below is what tests that. The thread counts are starting points. The three-buffer pool assumes no parallel phase runs more than about one tick behind, which the skeleton has to confirm under load.
+
+**Evidence to collect (pipeline skeleton).**
+
+1. `dotsix-server` with the four thread kinds, three-buffer views, and the queues above, driving synthetic entities and 2,048 synthetic clients that use the real `dotsix-protocol` messages over loopback queues (no sockets yet).
+2. Workloads: dispersed movement with 10,000 entities and 5% of them changing per tick, and a hot spot with 500 entities in one cell.
+3. Measured per phase at p50, p95 and p99: Apply plus Seal must stay at or below 25% of the tick, and total framework CPU at or below 50 µs per player per tick.
+4. Repeated at 256, 512, 1,024 and 2,048 clients at fixed density, to flag cost growing faster than linear (section 19.2).
+5. A counting global allocator in the benchmark confirms zero heap allocations per tick in steady state.
+6. View pool behavior: how often a fourth buffer is needed, and how far behind each phase runs.
+
+**Skeleton results (2026-12-06).** Measured with `cargo run --release -p dotsix-bench --bin skeleton` on one desktop: Intel Core i7-12700K (12 cores, 20 threads), 32 GB, Windows 11. The server ran with 4 I/O threads and 10 compute threads. The bots ran on 4 threads of the same machine. The transport is an in-process loopback, so Ingest and Send include decoding and routing but no system calls, encryption, or transport framing. There is no shared encoding cache yet: every client encodes its own entries. Each run lasted 10 seconds at 30 Hz plus 2 seconds of settling. Density was fixed: 10,000 NPCs over 4 × 4 km at 2,048 clients, scaled down with the client count, with 5% of NPCs changing per tick. Every player moved every tick.
+
+| Clients | Apply + Seal p99 (share of tick) | Framework CPU per player per tick | Cores used | Relevance / encode p99 (wall) | Downstream per player | Allocations per tick (phases 5–6 / I/O) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 107 µs (0.3%) | 13.7 µs | 0.10 | 0.76 / 0.73 ms | 53 kbps | 696 / 563 |
+| 512 | 162 µs (0.5%) | 16.0 µs | 0.25 | 1.10 / 0.86 ms | 56 kbps | 1,411 / 1,094 |
+| 1,024 | 254 µs (0.8%) | 16.4 µs | 0.50 | 1.94 / 1.36 ms | 58 kbps | 2,827 / 2,149 |
+| 2,048 | 476 µs (1.4%) | 18.9 µs | 1.15 | 4.06 / 2.72 ms | 60 kbps | 5,689 / 4,270 |
+| 2,048, hot spot | 568 µs (1.7%) | 18.5 µs | 1.12 | 3.23 / 2.46 ms | 67 kbps | 6,119 / 4,291 |
+
+The hot-spot run adds 500 NPCs in one 128 m cell, with 256 of the players starting within 100 m of it.
+
+What the numbers show:
+
+- **Serial phases:** Apply plus Seal stay under 2% of the tick against the 25% budget, and grow with changes, not population.
+- **Framework CPU** is under 19 µs per player per tick against the 50 µs budget. Per-player cost rose 38% from 256 to 2,048 clients at fixed density, so growth is slightly faster than linear. The scale track has to explain this (cache effects are the first suspect) before linearity is claimed.
+- **Overlap:** in every run there were no overruns, no skipped views, coordinator lag of 0 ticks, and no extra view buffers. The three-buffer assumption held at this load.
+- **Allocation (evidence item 5) is not met.** The writer allocates about 6 times per tick. Phases 5–6 allocate about 2.8 times per client per tick and I/O about 2.1, mostly per-datagram buffers, outbound batches, and decoded acknowledgments and reports. Pooled buffers are the next step.
+- **Join burst:** the largest relevance time, about 12 ms, came on the first tick, when every client ran a full refresh at once instead of the staggered tenth per tick. That is a mass-join burst, still inside the tick.
+- **Consistency:** at the end of every run, every bot held exactly the server's bindings, and every bound entity's motion matched the final view within quantization error. There were zero decode or protocol errors and nothing was dropped from a queue.
+
+These figures come from one machine, with loopback I/O and synthetic movement. They support the design but are not capacity claims (section 10.3).
+
+**Fallback.** If Seal is too expensive with three-buffer views, publish only the changed rows as an immutable per-tick change log, and let readers combine the log with a base view refreshed less often. If phase 2 exceeds its share, split it by spatial partition as section 4.1 allows. If the compute pool causes scheduling jitter, replace `rayon` with fixed worker threads, each owning a range of client slots.
+
+**Next gate.** The skeleton results are recorded in this record before gameplay features are built on the pipeline (backlog item 4). The F2 scale track confirms them nightly.

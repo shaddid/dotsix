@@ -2,7 +2,7 @@
 
 Working codebase for the GTA VI multiplayer framework described in
 `docs/multiplayer-framework-consolidated-plan.md` (v0.3, with
-decision records DR-001 and DR-002 in Appendix A).
+decision records DR-001 to DR-003 in Appendix A).
 
 Nothing here touches the game. Per the plan, the engine-independent core is
 built first, while the engine adapter waits for a retail PC release.
@@ -26,18 +26,23 @@ them.
 |---|---|---|
 | `crates/dotsix-protocol` | Bit-level encoding, entity references, authority epochs, sequence numbers, ghost indices, quantization, and replication messages (spawn/despawn records, spawn readiness and despawn acknowledgments, state packets with field masks, state acknowledgment ranges). Dependency-free; every decoder rejects bad input with an error instead of panicking. | Sections 6.1, 6.3, 7.3, 9.2, 9.4; DR-001 |
 | `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. Its tests run the full spawn/state/despawn lifecycle through the message codecs over faulty links. | Section 20.1, backlog items 5 and 8 |
+| `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool, I/O and script threads, per-phase metrics. Loopback transport only. | Section 4.1; DR-003 |
+| `crates/dotsix-bots` | Headless protocol client: applies lifecycle and state, acknowledges, reports its own motion, and counts every protocol violation. | Section 19.2 |
+| `crates/dotsix-bench` | Loopback harness, end-to-end consistency test, and the `skeleton` benchmark that produced DR-003's results. | DR-003 |
 
 Planned next, in order (section 20.1):
 
-1. `dotsix-server`: tick pipeline skeleton with per-phase metrics (section 4.1).
-2. `dotsix-bots`: headless load generator and nightly budget checks (section 19.2).
+1. Skeleton follow-ups from DR-003's results: pooled buffers to reach zero
+   steady-state allocation, the shared encoding cache, and an explanation of
+   the slightly faster-than-linear per-player cost.
+2. Distributed bots and nightly budget checks in CI (section 19.2).
 3. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
 4. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
 5. Luau script host (DR-002).
 
-Protocol follow-ups: baseline retention and resync on the client, entity
-dependencies in spawn records (seats, attachments), authority handoff
-messages (section 7.3), and coverage-guided fuzzing with `cargo-fuzz`.
+Protocol follow-ups: entity dependencies in spawn records (seats,
+attachments), prepared authority handoff (section 7.3), and coverage-guided
+fuzzing with `cargo-fuzz`.
 
 ## Commands
 
@@ -45,6 +50,9 @@ messages (section 7.3), and coverage-guided fuzzing with `cargo-fuzz`.
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+
+# Pipeline benchmark (DR-003): 256 to 2,048 clients plus a hot spot
+cargo run --release -p dotsix-bench --bin skeleton -- --seconds 10
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`. CI runs the same three
@@ -52,8 +60,9 @@ commands on Linux and Windows (`.github/workflows/ci.yml`).
 
 ## Rules
 
-- `unsafe` code is forbidden workspace-wide. Future I/O, SIMD, and FFI modules
-  will opt out individually, with documented invariants (DR-001).
+- `unsafe` code is forbidden workspace-wide. Modules that need it opt out
+  individually, with documented invariants (DR-001). The only one so far is
+  the benchmark's counting allocator in `dotsix-bench`.
 - Decoders handle untrusted input: return errors, never panic.
 
 ## License
