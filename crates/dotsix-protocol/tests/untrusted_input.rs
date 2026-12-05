@@ -7,7 +7,8 @@ use dotsix_protocol::bitstream::BitReader;
 use dotsix_protocol::ghost::{GhostIndex, index_bits};
 use dotsix_protocol::ids::WorldSessionEpoch;
 use dotsix_protocol::msg::{
-    ClientLifecycle, ServerLifecycle, StateAck, StatePacket, WireConfig, WireMessage,
+    ClientLifecycle, ClientStatePacket, ServerLifecycle, StateAck, StatePacket, WireConfig,
+    WireMessage,
 };
 use dotsix_protocol::quant::{AxisQuantizer, PositionProfile, QuatCodec, VelocityCodec};
 
@@ -92,7 +93,7 @@ fn check_reencodes<M: WireMessage + std::fmt::Debug>(
 fn message_decoders_survive_random_bytes() {
     let mut rng = Rng(0xD07_5EED);
     let config = WireConfig::provisional(WorldSessionEpoch(1), 64);
-    let mut accepted = [0u32; 4];
+    let mut accepted = [0u32; 5];
 
     for _ in 0..200_000 {
         let len = (rng.next_u64() % 40) as usize;
@@ -101,6 +102,7 @@ fn message_decoders_survive_random_bytes() {
         accepted[1] += u32::from(check_reencodes::<ClientLifecycle>(&bytes, &config, true));
         accepted[2] += u32::from(check_reencodes::<StatePacket>(&bytes, &config, false));
         accepted[3] += u32::from(check_reencodes::<StateAck>(&bytes, &config, true));
+        accepted[4] += u32::from(check_reencodes::<ClientStatePacket>(&bytes, &config, false));
     }
     // Random input should sometimes be valid, or the test exercises little.
     assert!(accepted.iter().all(|&count| count > 0), "{accepted:?}");

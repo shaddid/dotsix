@@ -174,7 +174,6 @@ impl Server {
         entries.sort_by_key(|entry| entry.ghost);
         let packet = StatePacket {
             seq: self.next_seq as u16,
-            baseline: None,
             entries,
         };
         self.sent.insert(self.next_seq);
@@ -257,6 +256,7 @@ impl Client {
                     subscription: despawn.subscription,
                 }
             }
+            ServerLifecycle::Control(_) => panic!("this server never grants control"),
         };
         reply.to_bytes(&self.config).unwrap()
     }
