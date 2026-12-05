@@ -24,17 +24,20 @@ them.
 
 | Crate | Purpose | Plan reference |
 |---|---|---|
-| `crates/dotsix-protocol` | Bit-level encoding, entity references, authority epochs, sequence numbers, ghost indices, quantization. Dependency-free; every decoder rejects bad input with an error instead of panicking. | Sections 6.1, 7.3, 9.2, 9.4; DR-001 |
-| `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. | Section 20.1, backlog item 5 |
+| `crates/dotsix-protocol` | Bit-level encoding, entity references, authority epochs, sequence numbers, ghost indices, quantization, and replication messages (spawn/despawn records, spawn readiness and despawn acknowledgments, state packets with field masks, state acknowledgment ranges). Dependency-free; every decoder rejects bad input with an error instead of panicking. | Sections 6.1, 6.3, 7.3, 9.2, 9.4; DR-001 |
+| `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. Its tests run the full spawn/state/despawn lifecycle through the message codecs over faulty links. | Section 20.1, backlog items 5 and 8 |
 
 Planned next, in order (section 20.1):
 
-1. Protocol messages: spawn/despawn records, entity state deltas, acknowledgments.
-2. `dotsix-server`: tick pipeline skeleton with per-phase metrics (section 4.1).
-3. `dotsix-bots`: headless load generator and nightly budget checks (section 19.2).
-4. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
-5. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
-6. Luau script host (DR-002).
+1. `dotsix-server`: tick pipeline skeleton with per-phase metrics (section 4.1).
+2. `dotsix-bots`: headless load generator and nightly budget checks (section 19.2).
+3. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
+4. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
+5. Luau script host (DR-002).
+
+Protocol follow-ups: baseline retention and resync on the client, entity
+dependencies in spawn records (seats, attachments), authority handoff
+messages (section 7.3), and coverage-guided fuzzing with `cargo-fuzz`.
 
 ## Commands
 

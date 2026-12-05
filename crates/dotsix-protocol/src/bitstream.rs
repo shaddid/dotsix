@@ -188,6 +188,19 @@ impl<'a> BitReader<'a> {
         self.bit_pos
     }
 
+    /// Confirms that only the final byte's zero padding remains, so a message
+    /// decoded from a whole buffer has exactly one valid encoding.
+    pub fn finish(&self) -> Result<(), DecodeError> {
+        let remaining = self.remaining_bits();
+        if remaining >= 8 {
+            return Err(DecodeError::InvalidValue);
+        }
+        if self.clone().read_bits(remaining as u32)? != 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(())
+    }
+
     /// Reads `bits` bits as an unsigned value.
     pub fn read_bits(&mut self, bits: u32) -> Result<u64, DecodeError> {
         if bits > 64 {
@@ -397,6 +410,21 @@ mod tests {
         assert_eq!(reader.bit_position(), 0);
         assert_eq!(reader.read_bits(8), Ok(0xAB));
         assert_eq!(reader.read_bits(65), Err(DecodeError::InvalidValue));
+    }
+
+    #[test]
+    fn finish_rejects_trailing_data_and_nonzero_padding() {
+        let mut reader = BitReader::new(&[0b0000_0101]);
+        assert_eq!(reader.read_bits(3), Ok(5));
+        assert_eq!(reader.finish(), Ok(()));
+
+        let mut reader = BitReader::new(&[0b0000_1101]);
+        assert_eq!(reader.read_bits(3), Ok(5));
+        assert_eq!(reader.finish(), Err(DecodeError::InvalidValue));
+
+        let reader = BitReader::new(&[0, 0]);
+        assert_eq!(reader.finish(), Err(DecodeError::InvalidValue));
+        assert_eq!(BitReader::new(&[]).finish(), Ok(()));
     }
 
     #[test]

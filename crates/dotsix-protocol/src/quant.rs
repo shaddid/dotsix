@@ -190,7 +190,9 @@ impl VelocityCodec {
         Ok(())
     }
 
-    /// Reads a velocity written by [`write`](Self::write).
+    /// Reads a velocity written by [`write`](Self::write). Rejects an escaped
+    /// velocity whose every component would have fit the quantized form, which
+    /// the writer never produces.
     pub fn read(&self, reader: &mut BitReader<'_>) -> Result<[f32; 3], DecodeError> {
         let escaped = reader.read_bool()?;
         let mut velocity = [0.0f32; 3];
@@ -200,6 +202,13 @@ impl VelocityCodec {
             } else {
                 self.axis.read(reader)? as f32
             };
+        }
+        if escaped
+            && velocity
+                .iter()
+                .all(|&component| self.axis.quantize(f64::from(component)).is_ok())
+        {
+            return Err(DecodeError::InvalidValue);
         }
         Ok(velocity)
     }
@@ -386,6 +395,18 @@ mod tests {
         assert_eq!(
             codec.write(&mut BitWriter::new(), [f32::NAN, 0.0, 0.0]),
             Err(QuantizeError::NonFinite)
+        );
+
+        // An escape the writer would never produce is rejected.
+        let mut writer = BitWriter::new();
+        writer.write_bool(true);
+        for value in slow {
+            writer.write_f32(value);
+        }
+        let bytes = writer.finish();
+        assert_eq!(
+            codec.read(&mut BitReader::new(&bytes)),
+            Err(DecodeError::InvalidValue)
         );
     }
 
