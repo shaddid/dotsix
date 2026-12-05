@@ -4,6 +4,7 @@ description = "dotsix wire protocol: identities, sequencing, ghost indices, and 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # Deliberately dependency-free: this crate is shared by the server, bots, and

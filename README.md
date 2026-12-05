@@ -7,6 +7,19 @@ decision records DR-001 and DR-002 in Appendix A).
 Nothing here touches the game. Per the plan, the engine-independent core is
 built first, while the engine adapter waits for a retail PC release.
 
+## Disclaimer
+
+dotsix is an independent, unofficial project made for educational and
+research purposes only. It is not affiliated with, endorsed by, sponsored by,
+or approved by Rockstar Games, Take-Two Interactive, or any of their
+subsidiaries. Grand Theft Auto, GTA, and Rockstar Games are trademarks of
+their respective owners and are used here only to describe what the project
+is for.
+
+This repository contains no game code, assets, or other copyrighted material
+from Rockstar Games or Take-Two Interactive, and does not help anyone obtain
+them.
+
 ## Layout
 
 | Crate | Purpose | Plan reference |
@@ -39,4 +52,32 @@ commands on Linux and Windows (`.github/workflows/ci.yml`).
 - `unsafe` code is forbidden workspace-wide. Future I/O, SIMD, and FFI modules
   will opt out individually, with documented invariants (DR-001).
 - Decoders handle untrusted input: return errors, never panic.
-- The license is not chosen yet; until it is, nothing here is published.
+
+## License
+
+dotsix is free and open source software, licensed under the
+[GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later),
+with a [script and resource exception](LICENSE-SCRIPT-EXCEPTION.md).
+
+In plain words:
+
+- **You can use, study, change, and share dotsix**, including for commercial
+  servers.
+- **If you improve dotsix, your improvements must stay open.** If you share a
+  modified version, you must share its source code under the same license. If
+  you run a modified version as a server that players connect to, you must
+  offer those players the source code of your modified version. Running it
+  unmodified needs nothing extra.
+- **Your scripts and assets are yours.** Gamemodes, scripts, maps, models, and
+  other content that run on dotsix through its scripting interface are not
+  covered by the AGPL. You can keep them private, sell them, or license them
+  however you like.
+- **The exception does not cover changes to dotsix itself**, such as patches
+  to the server, the script host, the protocol, or native plugins loaded into
+  its process. Those fall under the AGPL.
+
+This summary is for convenience only; the [LICENSE](LICENSE) and
+[LICENSE-SCRIPT-EXCEPTION.md](LICENSE-SCRIPT-EXCEPTION.md) files are the
+actual terms.
+
+Contributions are accepted under the same license and exception.

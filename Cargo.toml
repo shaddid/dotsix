@@ -7,7 +7,7 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-# License intentionally not set yet: it is an open project decision.
+license = "AGPL-3.0-or-later"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
