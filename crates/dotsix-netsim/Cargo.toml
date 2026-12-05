@@ -1,0 +1,15 @@
+[package]
+name = "dotsix-netsim"
+description = "Deterministic network fault simulator for dotsix tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+dotsix-protocol = { path = "../dotsix-protocol" }
+
+[lints]
+workspace = true
