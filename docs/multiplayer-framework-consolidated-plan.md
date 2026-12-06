@@ -928,11 +928,27 @@ Bot results certify the server core, not gameplay fidelity. Capacity claims stil
 
 **Status (2026-12-06).** Budgets as tests run nightly (`.github/workflows/scale.yml`). The `skeleton` benchmark measures each run and compares it with section 10.1. It fails the build when serial share, CPU per player, memory per player, downstream, upstream, steady-state allocations, overruns, skipped views, or end-state consistency exceed their limits. It flags per-player CPU growing more than 1.5× across the fixed-density sweep. Memory is reported per structure, estimated from container capacities: per-client replication state, world, view buffers, encoding cache, and recycled buffers. It stood at about 165 KiB per player at 1,024 players, against the 1 MB budget.
 
+**Distributed load generation (2026-12-06).** Bots now reach the server over quinn (DR-004) through `crates/dotsix-net`, from other processes or other machines. The `distributed` binary in `dotsix-bench` runs a server process and bot processes. Each bot connects, names its connection, and plays as it does in-process. At the end it sends what it holds, so the server checks consistency exactly as the in-process run does. When the run has real sockets, the CPU budget counts the server's whole process, quinn included and scripts excluded, because phases 1 and 7 contain the transport. Nightly, a hosted runner runs 1,024 bots in separate processes on the same 4-vCPU machine. A `reference` job runs 2,048 dispersed and hot-spot runs once a self-hosted runner with the `dotsix-reference` label is registered.
+
+Measured at 2,048 bots, 20-second windows, with the bots on the same i7-12700K. Every run had every bot connected and consistent, no skipped views, no lost packets, and every budget passing:
+
+| Platform | Workload | Join | Server cores | Server CPU per player per tick | Of which quinn and hand-off | Memory per player |
+|---|---|---:|---:|---:|---:|---:|
+| Linux (Docker, WSL2) | Dispersed | 1.9 s | 2.57 | 41.8 µs | 25.9 µs | 165 KiB |
+| Linux (Docker, WSL2) | Hot spot | 1.5 s | 2.89 | 47.2 µs | 31.4 µs | 174 KiB |
+| Windows 11 | Dispersed | 1.0 s | 2.61 | 42.7 µs | 32.1 µs | 167 KiB |
+| Windows 11 | Hot spot | 1.0 s | 2.89 | 47.2 µs | 36.3 µs | 171 KiB |
+
+Two findings:
+
+- **The transport is now most of the server's CPU,** 60–75% of it, and the hot spot sits within 6% of the 50 µs budget. The pipeline phases themselves stayed at 10–16 µs. Driving `quinn-proto` directly on the I/O threads (DR-004) is the next scale step. It removes the async hand-offs and the per-message copy and channel hop between the pipeline and the connection.
+- **Windows throttles background processes.** Started as a child process without a console, the server got about 1.4 cores. It then skipped 40% of its views and failed consistency, while the same binary started from a shell kept up. Windows 11's power throttling (EcoQoS) caused it. The harness processes now opt out at startup, and the dedicated server must do the same: community hosts start servers from launchers, panels, and service managers.
+
 Gaps, in order of closure:
 
-- GitHub-hosted runners have 4 vCPUs, so the nightly sweep covers 256, 512 and 1,024 players with the bots in-process. Per-player budgets apply at any count. The 2,048-player run and the weekly 2× run need a reference-class self-hosted runner.
-- Distributed load generation waits for the transport decision (section 9.1). A real transport is what lets bots run on other machines, and building a provisional reliable channel first would be discarded work.
-- Workloads are still uniform movement. Hot spots run locally; convoys, join and leave waves, mass disconnects, and loss profiles come with the transport.
+- Bots on separate machines have been run only on loopback so far, and the 2,048-player and weekly 2× runs need the reference-class self-hosted runner. Until it is registered, the nightly sweep covers 1,024 players.
+- On Linux, socket receive buffers are capped by `net.core.rmem_max` (208 KiB by default), below the 8 MiB the transport requests. The harness warns about it. Host setup must raise the cap.
+- Workloads are still uniform movement. Hot spots run locally. Convoys, join and leave waves, mass disconnects, and loss profiles through the transport benchmark's relay come next.
 
 ## 20. Implementation milestones and exit criteria
 
@@ -1395,3 +1411,5 @@ msquic was not measured. It is the same protocol class through a C library, so i
 **Fallback.** If driving `quinn-proto` directly does not bring transport CPU within the framework budget at 2× design load, or if Windows hosting cannot be made to work with quinn, benchmark GameNetworkingSockets with its certificate authority set up, and msquic, at that load before switching. The section 9.1 channel abstraction keeps either switch below the replication core.
 
 **Next gate.** Run quinn on separate client machines in the F2 scale track. Measure the `quinn-proto` driver against the async layer, and Windows hosting with an external load generator.
+
+**Follow-up (2026-12-06).** Bots now run over quinn in separate processes (section 19.2). With the pipeline at 2,048 players, the transport and its hand-off cost 26–36 µs per player per tick, against 10–16 µs for the pipeline phases, so the `quinn-proto` driver is the priority. That run also found Windows power throttling of background processes, which the server must opt out of (section 19.2).

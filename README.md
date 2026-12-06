@@ -26,18 +26,18 @@ them.
 |---|---|---|
 | `crates/dotsix-protocol` | Bit-level encoding, entity references, authority epochs, sequence numbers, ghost indices, quantization, and replication messages (spawn/despawn records, spawn readiness and despawn acknowledgments, state packets with field masks, state acknowledgment ranges). Dependency-free; every decoder rejects bad input with an error instead of panicking. | Sections 6.1, 6.3, 7.3, 9.2, 9.4; DR-001 |
 | `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. Its tests run the full spawn/state/despawn lifecycle through the message codecs over faulty links. | Section 20.1, backlog items 5 and 8 |
-| `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool with a shared encoding cache, recycled buffers between threads, I/O and script threads, per-phase metrics. Loopback transport only. | Section 4.1; DR-003 |
+| `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool with a shared encoding cache, recycled buffers between threads, I/O and script threads, per-phase metrics. Transport-independent: datagrams enter and leave through channels, which the harnesses connect to in-process bots or to `dotsix-net`. | Section 4.1; DR-003 |
 | `crates/dotsix-bots` | Headless protocol client: applies lifecycle and state, acknowledges, reports its own motion, and counts every protocol violation. | Section 19.2 |
-| `crates/dotsix-bench` | Loopback harness, end-to-end consistency test, and the `skeleton` benchmark that produced DR-003's results and checks the section 10.1 budgets nightly (`.github/workflows/scale.yml`). | DR-003; sections 10.1, 19.2 |
+| `crates/dotsix-net` | quinn transport for the section 9.1 channels: state in datagrams, lifecycle and control frames on one ordered stream, several server endpoints, paced admission. | Section 9.1; DR-004 |
+| `crates/dotsix-bench` | Loopback harness, end-to-end consistency tests, the `skeleton` benchmark that produced DR-003's results, and the `distributed` harness: server and bots in separate processes or machines over `dotsix-net`. Both check the section 10.1 budgets nightly (`.github/workflows/scale.yml`). | DR-003; sections 10.1, 19.2 |
 | `crates/dotsix-transport-bench` | Transport benchmark: quinn vs GameNetworkingSockets (opt-in `gns` feature, native library via `tools/gns`), with server, clients, and a lossy relay as separate processes. | Section 9.1; DR-004 |
 
 Planned next, in order (section 20.1):
 
-1. Distributed bots on quinn (DR-004), with the server on its
-   own machine, and the 2,048-player nightly run on a reference-class
-   self-hosted runner (section 19.2). Then drive `quinn-proto` directly
-   on the I/O threads and measure Windows hosting with an external load
-   generator.
+1. Drive `quinn-proto` directly on the pipeline's I/O threads (DR-004):
+   the transport is now most of the server's CPU at 2,048 players
+   (section 19.2). Register the reference-class self-hosted runner for
+   the nightly 2,048-player run, and run bots from separate machines.
 2. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
 3. Luau script host (DR-002).
 
@@ -58,6 +58,15 @@ cargo run --release -p dotsix-bench --bin skeleton -- --seconds 10
 
 # Scale-track budget check, as the nightly workflow runs it
 cargo run --release -p dotsix-bench --bin skeleton -- --seconds 20 --counts 256,512,1024 --no-hotspot --check
+
+# Server and bots in separate processes over quinn, on this machine
+cargo run --release -p dotsix-bench --bin distributed -- run --clients 2048 --bot-processes 4 --check
+
+# Across machines: start the server, then bots elsewhere with the address
+# and certificate it prints (each bot process takes a range of ids)
+distributed server --clients 2048 --cert server.der            # prints LISTENING and CERT
+distributed bots --servers 10.0.0.5:47100,10.0.0.5:47101,10.0.0.5:47102,10.0.0.5:47103 \
+  --cert server.der --first 0 --count 1024                    # and --first 1024 on another
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`. CI runs the same three
@@ -66,8 +75,10 @@ commands on Linux and Windows (`.github/workflows/ci.yml`).
 ## Rules
 
 - `unsafe` code is forbidden workspace-wide. Modules that need it opt out
-  individually, with documented invariants (DR-001). The only one so far is
-  the benchmark's counting allocator in `dotsix-bench`.
+  individually, with documented invariants (DR-001). So far: the
+  benchmark's counting allocator and the Windows power-throttling opt-out
+  in `dotsix-bench`, and the GameNetworkingSockets bindings in
+  `dotsix-transport-bench`.
 - Decoders handle untrusted input: return errors, never panic.
 
 ## License

@@ -7,11 +7,11 @@
 //! | Script worker | 4 Scripts ([`NpcWorkload`] until Luau arrives) |
 //! | Replication coordinator plus a `rayon` pool | 5 Relevance, 6 Encode |
 //!
-//! The skeleton's transport is a loopback: datagrams arrive through
-//! [`Uplink`] and leave through caller-supplied channels, so the pipeline can
-//! be measured before a transport is chosen (section 9.1). Handing a datagram
-//! to a downlink copies it, as a socket send would; those copies are counted
-//! apart from the server's own allocations.
+//! The pipeline does not own a transport: datagrams arrive through
+//! [`Uplink`] and leave through caller-supplied channels. The harnesses
+//! connect those to in-process bots, or to quinn through `dotsix-net`
+//! (DR-004). Handing a datagram to a downlink copies it, as a socket send
+//! would; those copies are counted apart from the server's own allocations.
 //!
 //! Buffers handed between threads come back through [`Recycler`]s once
 //! emptied, so a warmed-up pipeline does not allocate.
@@ -216,6 +216,19 @@ impl Uplink {
         self.senders[index]
             .send(IoEvent::Datagram(datagram))
             .is_ok()
+    }
+
+    /// Delivers a datagram without blocking. Gives it back if that thread's
+    /// queue is full or the server has shut down.
+    pub fn try_send(&self, datagram: Datagram) -> Result<(), Datagram> {
+        let index = datagram.conn.0 as usize % self.senders.len();
+        self.senders[index]
+            .try_send(IoEvent::Datagram(datagram))
+            .map_err(|error| match error {
+                TrySendError::Full(IoEvent::Datagram(datagram))
+                | TrySendError::Disconnected(IoEvent::Datagram(datagram)) => datagram,
+                _ => unreachable!("only datagrams are sent here"),
+            })
     }
 }
 

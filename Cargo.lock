@@ -221,9 +221,12 @@ dependencies = [
 name = "dotsix-bench"
 version = "0.0.0"
 dependencies = [
+ "cpu-time",
  "dotsix-bots",
+ "dotsix-net",
  "dotsix-protocol",
  "dotsix-server",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -231,6 +234,19 @@ name = "dotsix-bots"
 version = "0.0.0"
 dependencies = [
  "dotsix-protocol",
+]
+
+[[package]]
+name = "dotsix-net"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "dotsix-protocol",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

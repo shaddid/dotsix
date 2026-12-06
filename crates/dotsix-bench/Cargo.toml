@@ -8,7 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+cpu-time = "1.0.0"
 dotsix-bots = { path = "../dotsix-bots" }
+dotsix-net = { path = "../dotsix-net" }
 dotsix-protocol = { path = "../dotsix-protocol" }
 dotsix-server = { path = "../dotsix-server" }
 
@@ -21,3 +23,6 @@ missing_docs = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation"] }

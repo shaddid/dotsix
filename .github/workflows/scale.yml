@@ -3,10 +3,13 @@ name: scale
 # Scale track (plan section 19.2): budgets as tests. Runs nightly, on demand,
 # and on pull requests that change this workflow.
 #
-# GitHub-hosted runners have 4 vCPUs, so this runs 256 to 1,024 players with
-# the bots in-process. Per-player budgets hold at any count; the 2,048-player
-# design load needs reference-class hardware (a self-hosted runner) and bots
-# on separate machines.
+# GitHub-hosted runners have 4 vCPUs, so `budgets` runs 256 to 1,024 players
+# with the bots in-process, and `distributed` runs 1,024 bots in separate
+# processes over quinn (DR-004) on the same runner. Per-player budgets hold at
+# any count. The 2,048-player design load needs reference-class hardware:
+# `reference` runs only where a self-hosted runner labeled
+# `dotsix-reference` is registered and the repository variable
+# DOTSIX_REFERENCE_RUNNER is "true".
 
 on:
   schedule:
@@ -19,9 +22,14 @@ on:
       seconds:
         description: Movement time per run
         default: "20"
+      distributed_clients:
+        description: Bots in the distributed run
+        default: "1024"
   pull_request:
     paths:
       - .github/workflows/scale.yml
+      - crates/dotsix-net/**
+      - crates/dotsix-bench/src/bin/distributed.rs
 
 jobs:
   budgets:
@@ -43,3 +51,51 @@ jobs:
           --threads "$(nproc)"
           --check
           --summary "$GITHUB_STEP_SUMMARY"
+
+  distributed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CLIENTS: ${{ inputs.distributed_clients || '1024' }}
+      SECONDS_PER_RUN: ${{ inputs.seconds || '20' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo build --release -p dotsix-bench --bin distributed
+      - name: Server and bots in separate processes over quinn
+        # The server's whole process CPU, quinn included, is checked against
+        # the framework budget; bots share the runner, so leave them few threads.
+        run: >
+          ./target/release/distributed run
+          --clients "$CLIENTS"
+          --seconds "$SECONDS_PER_RUN"
+          --bot-processes 2
+          --bot-threads 1
+          --threads "$(nproc)"
+          --check
+          --summary "$GITHUB_STEP_SUMMARY"
+
+  reference:
+    if: vars.DOTSIX_REFERENCE_RUNNER == 'true'
+    runs-on: [self-hosted, dotsix-reference]
+    timeout-minutes: 60
+    env:
+      SECONDS_PER_RUN: ${{ inputs.seconds || '60' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo build --release -p dotsix-bench --bins
+      - name: Design load in-process, all counts and the hot spot
+        run: >
+          ./target/release/skeleton
+          --seconds "$SECONDS_PER_RUN"
+          --check
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Design load over quinn, dispersed
+        run: >
+          ./target/release/distributed run --clients 2048 --bot-processes 4
+          --seconds "$SECONDS_PER_RUN" --check --summary "$GITHUB_STEP_SUMMARY"
+      - name: Design load over quinn, hot spot
+        run: >
+          ./target/release/distributed run --clients 2048 --bot-processes 4 --hotspot
+          --seconds "$SECONDS_PER_RUN" --check --summary "$GITHUB_STEP_SUMMARY"

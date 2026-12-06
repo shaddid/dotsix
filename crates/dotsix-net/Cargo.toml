@@ -1,0 +1,22 @@
+[package]
+name = "dotsix-net"
+description = "quinn transport for the dotsix channels (plan section 9.1, DR-004)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Depends only on the protocol, so bots on other machines can use it without
+# the server (section 19.2).
+[dependencies]
+bytes = "1.12.2"
+dotsix-protocol = { path = "../dotsix-protocol" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "crypto"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+socket2 = "0.6.5"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "net"] }
+
+[lints]
+workspace = true
