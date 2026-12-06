@@ -136,6 +136,15 @@ impl Outbound {
         self.control.clear();
     }
 
+    /// Heap bytes reserved by the buffers.
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memory::vec_bytes;
+        vec_bytes(&self.lifecycle)
+            + vec_bytes(&self.lifecycle_ends)
+            + vec_bytes(&self.state)
+            + vec_bytes(&self.control)
+    }
+
     /// The encoded lifecycle messages, in order.
     pub fn lifecycle_messages(&self) -> impl Iterator<Item = &[u8]> + '_ {
         let mut start = 0;
@@ -208,6 +217,11 @@ impl EncodeCache {
     /// Codes of `slot`, by field group.
     pub fn codes(&self, slot: u32) -> &[FieldCode; GROUPS] {
         &self.codes[slot as usize]
+    }
+
+    /// Heap bytes reserved by the cache.
+    pub fn heap_bytes(&self) -> usize {
+        crate::memory::vec_bytes(&self.codes)
     }
 
     /// Slot encodings computed so far.
@@ -400,6 +414,27 @@ impl ClientSlot {
                 })
             })
             .collect()
+    }
+
+    /// Heap bytes reserved by this client's replication state, estimated
+    /// from container capacities.
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memory::{deque_bytes, map_bytes, set_bytes, vec_bytes};
+        self.ghosts.heap_bytes()
+            + vec_bytes(&self.bound)
+            + vec_bytes(&self.order)
+            + vec_bytes(&self.doomed)
+            + deque_bytes(&self.sent_ghosts)
+            + map_bytes(&self.releasing)
+            + deque_bytes(&self.sent)
+            + vec_bytes(&self.inbound)
+            + vec_bytes(&self.wanted)
+            + set_bytes(&self.wanted_set)
+            + deque_bytes(&self.to_spawn)
+            + vec_bytes(&self.entries)
+            + vec_bytes(&self.entry_ghosts)
+            + vec_bytes(&self.scratch)
+            + self.out.heap_bytes()
     }
 
     /// Number of ghost indices waiting for a despawn acknowledgment.

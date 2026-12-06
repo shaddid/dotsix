@@ -11,7 +11,7 @@ use std::sync::Arc;
 use dotsix_protocol::ids::{AuthorityEpoch, ConnectionId, EntityRef};
 use dotsix_protocol::msg::{EntityKind, MotionState};
 
-use crate::world::{CellKey, Columns, GROUPS, Tick, World};
+use crate::world::{CellKey, Columns, GROUPS, Tick, World, grid_bytes};
 
 /// The world as sealed at the end of one tick's Apply phase.
 #[derive(Debug, Clone, Default)]
@@ -89,6 +89,11 @@ impl TickView {
         }
     }
 
+    /// Heap bytes reserved by this view.
+    pub fn heap_bytes(&self) -> usize {
+        self.columns.heap_bytes() + grid_bytes(&self.grid)
+    }
+
     fn refresh_from(&mut self, world: &World) -> bool {
         self.cell_size = world.config().cell_size;
         let incremental = self.tick > 0
@@ -156,6 +161,11 @@ impl ViewPool {
     /// Counters so far.
     pub fn stats(&self) -> ViewPoolStats {
         self.stats
+    }
+
+    /// Heap bytes reserved by every buffer in the pool.
+    pub fn heap_bytes(&self) -> usize {
+        self.buffers.iter().map(|buffer| buffer.heap_bytes()).sum()
     }
 
     /// Phase 3: closes the world's tick and publishes it as a view.

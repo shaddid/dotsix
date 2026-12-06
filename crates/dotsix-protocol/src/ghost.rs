@@ -102,6 +102,14 @@ impl GhostAllocator {
         })
     }
 
+    /// Heap bytes reserved, estimated from container capacities.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.slots.capacity() * size_of::<Slot>()
+            + self.free.capacity() * size_of::<u16>()
+            + self.bound.capacity() * (size_of::<(EntityRef, u16)>() + 1)
+    }
+
     /// Bits used to encode an index for this connection.
     pub fn index_bits(&self) -> u32 {
         self.index_bits

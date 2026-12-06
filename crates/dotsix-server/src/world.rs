@@ -119,6 +119,18 @@ impl Columns {
         self.epoch.resize(len, AuthorityEpoch::default());
     }
 
+    /// Heap bytes reserved by the columns.
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memory::vec_bytes;
+        vec_bytes(&self.entity)
+            + vec_bytes(&self.kind)
+            + vec_bytes(&self.model)
+            + vec_bytes(&self.motion)
+            + vec_bytes(&self.changed)
+            + vec_bytes(&self.producer)
+            + vec_bytes(&self.epoch)
+    }
+
     /// Copies one slot from `from`, growing if needed.
     pub fn copy_row(&mut self, from: &Self, slot: usize) {
         self.grow_to(slot + 1);
@@ -453,6 +465,26 @@ impl World {
         Some(self.log.iter().filter(move |set| set.tick > tick))
     }
 
+    /// Heap bytes reserved by the world, estimated from capacities.
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memory::{deque_bytes, map_bytes, vec_bytes};
+        self.columns.heap_bytes()
+            + vec_bytes(&self.cell)
+            + vec_bytes(&self.fences)
+            + vec_bytes(&self.last_report)
+            + vec_bytes(&self.free)
+            + map_bytes(&self.index)
+            + grid_bytes(&self.grid)
+            + vec_bytes(&self.dirty_slots)
+            + vec_bytes(&self.dirty_cells)
+            + deque_bytes(&self.log)
+            + self
+                .log
+                .iter()
+                .map(|set| vec_bytes(&set.slots) + vec_bytes(&set.cells))
+                .sum::<usize>()
+    }
+
     /// The component columns.
     pub fn columns(&self) -> &Columns {
         &self.columns
@@ -462,6 +494,11 @@ impl World {
     pub fn grid(&self) -> &HashMap<CellKey, Vec<u32>> {
         &self.grid
     }
+}
+
+/// Heap bytes reserved by a spatial grid.
+pub fn grid_bytes(grid: &HashMap<CellKey, Vec<u32>>) -> usize {
+    crate::memory::map_bytes(grid) + grid.values().map(crate::memory::vec_bytes).sum::<usize>()
 }
 
 #[cfg(test)]

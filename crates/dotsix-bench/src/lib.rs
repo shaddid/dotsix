@@ -5,6 +5,8 @@
 //! settle so [`verify`] can compare what every bot holds with the server's
 //! final view.
 
+pub mod budget;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use dotsix_bots::{Bot, BotStats};
 use dotsix_protocol::ghost::GhostIndex;
-use dotsix_protocol::ids::{ConnectionId, EntityRef};
+use dotsix_protocol::ids::{ConnectionId, EntityRef, WorldSessionEpoch};
 use dotsix_protocol::msg::{EntityKind, MotionState, SubscriptionRevision};
 use dotsix_server::pipeline::{
     self, Channel, Datagram, Population, ServerConfig, ServerReport, StartError,
@@ -61,6 +63,48 @@ pub struct Outcome {
     /// Time bot threads spent working rather than sleeping, summed: the
     /// load the bots put on the machine the server shares.
     pub bot_busy: Duration,
+}
+
+/// Players the design targets (section 10.1); fixed-density scenarios scale
+/// from it.
+pub const DESIGN_CLIENTS: usize = 2_048;
+const DESIGN_NPCS: f32 = 10_000.0;
+const DESIGN_HALF_EXTENT: f32 = 2_000.0;
+/// Threads the bots run on in fixed-density scenarios.
+pub const BOT_THREADS: usize = 4;
+
+impl Scenario {
+    /// The fixed-density workload of DR-003's results: 10,000 NPCs over
+    /// 4 × 4 km at 2,048 players, area and NPCs scaled with `clients`, 5% of
+    /// NPCs changing per tick. A hot spot adds 500 NPCs in one cell with 256
+    /// players starting near it. The server is sized for `threads` hardware
+    /// threads minus the bots'. Allocations are counted over the second half
+    /// of the run.
+    pub fn fixed_density(clients: usize, hotspot: bool, seconds: u64, threads: usize) -> Self {
+        let mut server = ServerConfig::provisional(
+            WorldSessionEpoch(1),
+            threads.saturating_sub(BOT_THREADS).max(2),
+        );
+        let ticks_per_second = (1.0 / server.tick_interval.as_secs_f64()).round() as u64;
+        server.measure_from_tick = seconds * ticks_per_second / 2;
+        let scale = clients as f32 / DESIGN_CLIENTS as f32;
+        let half_extent = DESIGN_HALF_EXTENT * scale.sqrt();
+        let npcs = (DESIGN_NPCS * scale) as usize;
+        server.workload.moves_per_tick = npcs / 20;
+        server.workload.half_extent = half_extent;
+        Self {
+            clients,
+            npcs,
+            hotspot_npcs: if hotspot { 500 } else { 0 },
+            hotspot_players: if hotspot { 256 } else { 0 },
+            half_extent,
+            run_ticks: seconds * ticks_per_second,
+            settle_ticks: 2 * ticks_per_second,
+            bot_threads: BOT_THREADS,
+            server,
+            seed: 2026,
+        }
+    }
 }
 
 fn random_motion(rng: &mut Rng, center: [f32; 2], half_extent: f32) -> MotionState {

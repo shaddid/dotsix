@@ -1,20 +1,26 @@
-//! Pipeline skeleton benchmark: DR-003 evidence items 2 to 6.
+//! Pipeline skeleton benchmark and scale-track budget check (DR-003,
+//! sections 10.1 and 19.2).
 //!
-//! Runs a dispersed workload at 256, 512, 1,024, and 2,048 clients at fixed
-//! density, then a hot spot at 2,048, and prints per-phase timings, derived
-//! budgets, allocations, and a consistency check.
+//! Runs a dispersed workload at several player counts at fixed density, then a
+//! hot spot at 2,048, prints per-phase timings, and compares every run with
+//! the section 10.1 budgets.
 //!
 //! ```text
-//! cargo run --release -p dotsix-bench --bin skeleton -- [--seconds S] [--only CLIENTS] [--threads N]
+//! cargo run --release -p dotsix-bench --bin skeleton -- [options]
+//!   --seconds S        movement time per run (default 10)
+//!   --counts A,B,...   dispersed player counts (default 256,512,1024,2048)
+//!   --only N           one dispersed run at N players, no hot spot
+//!   --no-hotspot       skip the hot-spot run
+//!   --threads N        size the server as if the machine had N hardware threads
+//!   --check            exit with status 1 if any budget is exceeded
+//!   --summary PATH     append a Markdown report to PATH (such as a CI job summary)
 //! ```
-//!
-//! `--threads` sizes the server as if the machine had `N` hardware threads
-//! (default: all of them), for runs pinned to a subset of cores.
 
+use std::io::Write as _;
+
+use dotsix_bench::budget::{self, Budgets, Measures, cache_cpu_us};
 use dotsix_bench::{Outcome, Scenario, run, verify};
-use dotsix_protocol::ids::WorldSessionEpoch;
 use dotsix_server::metrics::Histogram;
-use dotsix_server::pipeline::ServerConfig;
 
 /// Counts heap allocations per thread, so the server can attribute them to
 /// phases (DR-003 evidence item 5).
@@ -75,40 +81,10 @@ mod counting {
 #[global_allocator]
 static ALLOCATOR: counting::Counting = counting::Counting;
 
-const BOT_THREADS: usize = 4;
-const DESIGN_CLIENTS: f32 = 2_048.0;
-const DESIGN_NPCS: f32 = 10_000.0;
-const DESIGN_HALF_EXTENT: f32 = 2_000.0;
-
 fn scenario(clients: usize, hotspot: bool, seconds: u64, threads: usize) -> Scenario {
-    // Leave the bots their own threads on a shared machine.
-    let mut server = ServerConfig::provisional(
-        WorldSessionEpoch(1),
-        threads.saturating_sub(BOT_THREADS).max(2),
-    );
-    server.alloc_counter = Some(counting::count);
-    let ticks_per_second = (1.0 / server.tick_interval.as_secs_f64()).round() as u64;
-    // Count allocations over the second half of the run, after buffers warm up.
-    server.measure_from_tick = seconds * ticks_per_second / 2;
-    // Fixed density: the area and NPC count scale with the client count.
-    let scale = clients as f32 / DESIGN_CLIENTS;
-    let half_extent = DESIGN_HALF_EXTENT * scale.sqrt();
-    let npcs = (DESIGN_NPCS * scale) as usize;
-    // 5% of NPCs change per tick (DR-003 evidence item 2).
-    server.workload.moves_per_tick = npcs / 20;
-    server.workload.half_extent = half_extent;
-    Scenario {
-        clients,
-        npcs,
-        hotspot_npcs: if hotspot { 500 } else { 0 },
-        hotspot_players: if hotspot { 256 } else { 0 },
-        half_extent,
-        run_ticks: seconds * ticks_per_second,
-        settle_ticks: 2 * ticks_per_second,
-        bot_threads: BOT_THREADS,
-        server,
-        seed: 2026,
-    }
+    let mut scenario = Scenario::fixed_density(clients, hotspot, seconds, threads);
+    scenario.server.alloc_counter = Some(counting::count);
+    scenario
 }
 
 fn row(name: &str, histogram: &Histogram) {
@@ -176,7 +152,7 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
 
     // The cache pass runs on the whole pool; its wall time understates its CPU
     // by at most the pool width, so count it at full width.
-    let cache_cpu_us = stage.cache.sum() as f64 * scenario.server.compute_threads as f64;
+    let cache_cpu_us = cache_cpu_us(&stage.cache, scenario.server.compute_threads);
     let framework_us = writer.serial.sum() as f64
         + stage.dispatch.sum() as f64
         + cache_cpu_us
@@ -237,6 +213,18 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
         io_allocations as f64 / measured,
         transport_allocations as f64 / measured
     );
+    let memory = &report.memory;
+    let kib = |bytes: usize| bytes as f64 / 1024.0;
+    println!(
+        "  memory: {:.0} KiB per player; clients {:.1} MiB (largest {:.0} KiB), world {:.1} MiB, views {:.1} MiB, cache {:.1} MiB, spare buffers {:.1} MiB",
+        kib(memory.total()) / clients,
+        kib(memory.clients) / 1024.0,
+        kib(memory.largest_client),
+        kib(memory.world) / 1024.0,
+        kib(memory.views) / 1024.0,
+        kib(memory.encode_cache) / 1024.0,
+        kib(memory.spare_buffers) / 1024.0
+    );
     let check = verify(outcome);
     println!(
         "  consistency: {} ({} bindings compared; {:?}); bot errors {}; dropped queue items {}",
@@ -250,37 +238,87 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
 
 fn main() {
     let mut seconds = 10;
-    let mut only = None;
+    let mut counts = vec![256, 512, 1_024, 2_048];
+    let mut hotspot = true;
     let mut threads = std::thread::available_parallelism().map_or(8, usize::from);
+    let mut enforce = false;
+    let mut summary = None;
     let mut args = std::env::args().skip(1);
+    let usage = || -> ! {
+        eprintln!(
+            "usage: skeleton [--seconds S] [--counts A,B,..] [--only N] [--no-hotspot] [--threads N] [--check] [--summary PATH]"
+        );
+        std::process::exit(2);
+    };
     while let Some(arg) = args.next() {
+        let mut value = || args.next().unwrap_or_else(|| usage());
         match arg.as_str() {
-            "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(seconds),
-            "--only" => only = args.next().and_then(|v| v.parse().ok()),
-            "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(threads),
-            _ => {
-                eprintln!("usage: skeleton [--seconds S] [--only CLIENTS] [--threads N]");
-                std::process::exit(2);
+            "--seconds" => seconds = value().parse().unwrap_or_else(|_| usage()),
+            "--counts" => {
+                counts = value()
+                    .split(',')
+                    .map(|count| count.trim().parse().unwrap_or_else(|_| usage()))
+                    .collect();
             }
+            "--only" => {
+                counts = vec![value().parse().unwrap_or_else(|_| usage())];
+                hotspot = false;
+            }
+            "--no-hotspot" => hotspot = false,
+            "--threads" => threads = value().parse().unwrap_or_else(|_| usage()),
+            "--check" => enforce = true,
+            "--summary" => summary = Some(value()),
+            _ => usage(),
         }
     }
 
-    let counts: Vec<usize> = match only {
-        Some(clients) => vec![clients],
-        None => vec![256, 512, 1_024, 2_048],
-    };
+    let mut measures = Vec::new();
     for &clients in &counts {
         let scenario = scenario(clients, false, seconds, threads);
         let outcome = run(&scenario).expect("server starts");
-        report(
-            &format!("dispersed, {clients} clients"),
-            &scenario,
-            &outcome,
-        );
+        let label = format!("dispersed, {clients} clients");
+        report(&label, &scenario, &outcome);
+        measures.push(Measures::new(&label, true, &scenario, &outcome));
     }
-    if only.is_none() {
+    if hotspot {
         let scenario = scenario(2_048, true, seconds, threads);
         let outcome = run(&scenario).expect("server starts");
-        report("hot spot, 2048 clients", &scenario, &outcome);
+        let label = "hot spot, 2048 clients";
+        report(label, &scenario, &outcome);
+        measures.push(Measures::new(label, false, &scenario, &outcome));
+    }
+
+    let checks = budget::evaluate(&Budgets::default(), &measures);
+    let markdown = budget::markdown(&measures, &checks);
+    println!(
+        "
+{markdown}"
+    );
+    if let Some(path) = summary {
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(markdown.as_bytes()));
+        if let Err(error) = written {
+            eprintln!("cannot write summary to {path}: {error}");
+        }
+    }
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        // Workflow commands: failures and flags show up as job annotations.
+        for check in checks.iter().filter(|c| c.status != budget::Status::Pass) {
+            let level = if check.status == budget::Status::Fail {
+                "error"
+            } else {
+                "warning"
+            };
+            println!(
+                "::{level} title=Scale budget::{}: {} {} (limit {})",
+                check.run, check.name, check.measured, check.limit
+            );
+        }
+    }
+    if enforce && budget::failed(&checks) {
+        std::process::exit(1);
     }
 }
