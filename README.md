@@ -2,7 +2,7 @@
 
 Working codebase for the GTA VI multiplayer framework described in
 `docs/multiplayer-framework-consolidated-plan.md` (v0.3, with
-decision records DR-001 to DR-004 in Appendix A).
+decision records DR-001 to DR-004 in `docs/decisions/`).
 
 Nothing here touches the game. Per the plan, the engine-independent core is
 built first, while the engine adapter waits for a retail PC release.

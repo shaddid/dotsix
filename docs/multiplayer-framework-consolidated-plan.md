@@ -21,7 +21,7 @@ Quick navigation:
 - [Movement and combat](#11-movement-combat-and-collisions), [sync tracks](#12-track-a-and-track-b-compatibility), and [population](#13-shared-population-and-world-state)
 - [Resources and UI](#14-resource-platform-sdk-and-ui), [persistence](#15-persistence-and-transaction-correctness), and [joining/content/voice](#16-join-flow-content-identity-and-voice)
 - [Operations and scaling](#17-operations-failure-recovery-and-later-scaling) and [hosting/developer platform](#18-platform-for-operators-and-developers)
-- [Validation](#19-validation-strategy-and-acceptance-profiles), [milestones](#20-implementation-milestones-and-exit-criteria), [open decisions](#21-open-decisions-and-risk-register), [change ledger](#22-consolidation-ledger), and [decision records](#appendix-a-decision-records)
+- [Validation](#19-validation-strategy-and-acceptance-profiles), [milestones](#20-implementation-milestones-and-exit-criteria), [open decisions](#21-open-decisions-and-risk-register), [change ledger](#22-consolidation-ledger), and [decision records](decisions/README.md)
 
 ## 1. Product and design direction
 
@@ -97,14 +97,14 @@ These are design inputs. GTA VI-specific parameters still come from measurement.
 | Decision | Direction |
 |---|---|
 | Primary architecture | One world process per server, using all cores; replication and simulation have separate internal interfaces. Regional multi-process simulation is a later option, not a prerequisite for 2,048 players. |
-| Server concurrency | One logical writer for world state per tick; network I/O, relevance, prioritization, serialization, and scripts run in parallel against immutable tick views (section 4.1). See [DR-003](#dr-003-server-tick-pipeline-and-concurrency). |
-| Implementation languages | Rust for the server core, the shared protocol codec, the bot load generator, the client networking core, and the adapter logic; a minimal C++ shim, wrapped by Rust, only where the engine's C++ conventions require it. The reasons are memory safety on untrusted input and compiler-checked concurrency, not raw speed. See [DR-001](#dr-001-implementation-languages-and-code-layout). |
+| Server concurrency | One logical writer for world state per tick; network I/O, relevance, prioritization, serialization, and scripts run in parallel against immutable tick views (section 4.1). See [DR-003](decisions/DR-003-server-tick-pipeline.md). |
+| Implementation languages | Rust for the server core, the shared protocol codec, the bot load generator, the client networking core, and the adapter logic; a minimal C++ shim, wrapped by Rust, only where the engine's C++ conventions require it. The reasons are memory safety on untrusted input and compiler-checked concurrency, not raw speed. See [DR-001](decisions/DR-001-implementation-languages.md). |
 | Authority | The server owns existence, permissions, accepted state, and durable outcomes. Client-simulated state has explicitly limited validation. |
 | Sync tracks | Framework-defined Track A first; validated, build-specific native Track B where it improves fidelity. Neither is assumed available before adapter proof. |
 | Entity identity | Session-scoped, non-reused 64-bit entity numbers on the server; compact per-connection ghost indices on the wire (section 6.1); local handles and durable database IDs are separate. |
 | Gameplay population | Shared simulation for collidable or gameplay-relevant population, with density budgets that shrink where players are dense. Local-only content must be cosmetic. |
-| Resource runtime | **Decided: Lua, using the Luau dialect, for all gameplay scripts on server and client.** One sandboxed, interruptible VM per resource. TypeScript/HTML/CSS for browser UI and tooling. See [DR-002](#dr-002-gameplay-scripting-language) and section 14.1. |
-| Transport | Benchmark an established secure transport implementation; do not make a new crypto/reliability stack a prerequisite. Batched, multi-threaded socket I/O is required (section 9.6). Decided: quinn (QUIC with unreliable datagrams); see [DR-004](#dr-004-transport). |
+| Resource runtime | **Decided: Lua, using the Luau dialect, for all gameplay scripts on server and client.** One sandboxed, interruptible VM per resource. TypeScript/HTML/CSS for browser UI and tooling. See [DR-002](decisions/DR-002-gameplay-scripting-language.md) and section 14.1. |
+| Transport | Benchmark an established secure transport implementation; do not make a new crypto/reliability stack a prerequisite. Batched, multi-threaded socket I/O is required (section 9.6). Decided: quinn (QUIC with unreliable datagrams); see [DR-004](decisions/DR-004-transport.md). |
 | Bandwidth | Efficiency is a release criterion: send-on-divergence, compact IDs, distance-scaled precision, and measured per-component byte accounting (section 9.5). |
 | Content delivery | HTTPS/content service with hash-addressed caching; bulk assets do not share the gameplay reliability queue. |
 | Persistence | Transactional durable state with idempotent commands and recoverable publication of results; batched write-behind for non-critical state. Embedded database by default, external database for large servers. |
@@ -180,7 +180,7 @@ Default tick rate is 30 Hz. It is a per-server setting; 20 Hz is a candidate for
 | 6. Prioritize and encode | Worker pool, partitioned by client | Pick what fits the budget; encode deltas through the shared encoding cache | Updates actually sent |
 | 7. Send | Network I/O pool | Frame, encrypt, batch, pace | Outbound packets |
 
-Phases 4–7 of tick N overlap phases 1–3 of tick N+1 ([DR-003](#dr-003-server-tick-pipeline-and-concurrency) records how). Only phases 2–3 are serial. They must stay proportional to changes, not to population, and use at most about 25% of the tick at design load. That ceiling is a target to measure, not a fact.
+Phases 4–7 of tick N overlap phases 1–3 of tick N+1 ([DR-003](decisions/DR-003-server-tick-pipeline.md) records how). Only phases 2–3 are serial. They must stay proportional to changes, not to population, and use at most about 25% of the tick at design load. That ceiling is a target to measure, not a fact.
 
 Rules:
 
@@ -192,7 +192,7 @@ Rules:
 ### 4.2 Data layout and memory
 
 - Hot components are stored column-wise per component type and indexed by a dense internal slot. A table maps the 64-bit entity reference to its slot. Each phase scans only the columns it needs.
-- **Shared history, per-client revision numbers.** *(Amended by [DR-003](#dr-003-server-tick-pipeline-and-concurrency): the view stores a last-changed tick per field group instead of a ring of past values, and a history ring returns only if value-relative coding is adopted.)* Each entity keeps a bounded ring of recent component revisions. Per ghost, a client stores only the last revision it acknowledged as usable. A delta is computed from the history entry at that revision to the current state, and clients that acknowledged the same revision share the encoded bytes (section 9.3). Per-client memory is then proportional to relevant entities × a few integers, not × component size. If the acknowledged revision has left the ring, the client gets full state (section 9.2).
+- **Shared history, per-client revision numbers.** *(Amended by [DR-003](decisions/DR-003-server-tick-pipeline.md): the view stores a last-changed tick per field group instead of a ring of past values, and a history ring returns only if value-relative coding is adopted.)* Each entity keeps a bounded ring of recent component revisions. Per ghost, a client stores only the last revision it acknowledged as usable. A delta is computed from the history entry at that revision to the current state, and clients that acknowledged the same revision share the encoded bytes (section 9.3). Per-client memory is then proportional to relevant entities × a few integers, not × component size. If the acknowledged revision has left the ring, the client gets full state (section 9.2).
 - Steady state does no heap allocation per packet or per entity update: per-tick arenas, pooled buffers, fixed-capacity queues.
 - Every structure that grows with players, entities, subscriptions, or resources has a declared memory budget (section 10.1) and is reported by the server.
 
@@ -401,7 +401,7 @@ Rules:
 
 ### 9.1 Transport selection and channels
 
-Benchmark established secure transports against the channel requirements before choosing one. [DR-004](#dr-004-transport) records the benchmark and the decision: quinn. QUIC with unreliable datagrams is one candidate class; [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) defines that extension alongside reliable streams (implementations to evaluate include msquic and quinn). A maintained game-oriented UDP transport is another candidate, such as Valve's [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets), which also supports relayed connections. Document licensing, platforms, congestion behavior, latency, and implementation cost in a decision record.
+Benchmark established secure transports against the channel requirements before choosing one. [DR-004](decisions/DR-004-transport.md) records the benchmark and the decision: quinn. QUIC with unreliable datagrams is one candidate class; [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) defines that extension alongside reliable streams (implementations to evaluate include msquic and quinn). A maintained game-oriented UDP transport is another candidate, such as Valve's [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets), which also supports relayed connections. Document licensing, platforms, congestion behavior, latency, and implementation cost in a decision record.
 
 Scale adds selection criteria: CPU per packet at 50,000–100,000 packets per second per server, memory per connection at 2,000–4,000 connections, support for batched socket I/O (section 9.6), and compatibility with a relay network that hides server addresses (section 18.3).
 
@@ -975,10 +975,10 @@ Do not commit to release dates or population claims until engine feasibility and
 1. Record retail PC availability/integration assumptions and supported build fingerprint requirements; no executable porting work is implied. Obtain a legal and policy review of the project's position (section 21).
 2. Define adapter capability probes, including entity pool limits and per-entity frame cost, and capture a two-client player/vehicle lifecycle experiment.
 3. Specify entity references, ghost indices, lifecycle/subscription revisions, authority epochs, and relationship invariants in executable protocol schemas.
-4. Run the DR-001 spike (Appendix A): a Rust client DLL wrapping a minimal C++ shim, decoder fuzzing, and the pipeline skeleton at 2,048 synthetic clients. Write the tick pipeline decision record (section 4.1; proposed as DR-003), and build the pipeline skeleton with per-phase metrics before any gameplay features.
+4. Run the [DR-001](decisions/DR-001-implementation-languages.md) spike: a Rust client DLL wrapping a minimal C++ shim, decoder fuzzing, and the pipeline skeleton at 2,048 synthetic clients. Write the tick pipeline decision record (section 4.1; proposed as DR-003), and build the pipeline skeleton with per-phase metrics before any gameplay features.
 5. Build a transport-independent loopback/fault harness with delayed, duplicated, reordered, and lost messages.
 6. Build the headless bot load generator and nightly budget checks (section 19.2) alongside the fault harness, so scale regressions are visible from the first replication code.
-7. Benchmark secure transport candidates against state/lifecycle/event separation, packets per second per core, batched I/O, relay compatibility, and bandwidth accounting. Done for quinn and GameNetworkingSockets: [DR-004](#dr-004-transport).
+7. Benchmark secure transport candidates against state/lifecycle/event separation, packets per second per core, batched I/O, relay compatibility, and bandwidth accounting. Done for quinn and GameNetworkingSockets: [DR-004](decisions/DR-004-transport.md).
 8. Implement creation, spawn-readiness acknowledgment, state snapshots, baseline reset, destruction, and stream reentry before compression tuning.
 9. Add prepared ownership handoff and failure injection; inspect stale-packet rejection in the entity debugger.
 10. Run low-player vehicle collision experiments and choose a supported physics policy before scaling or broad gameplay API commitments.
@@ -1058,358 +1058,17 @@ v0.2 fixed many correctness problems in v0.1, but it treated scale as research t
 | Scope limited to one server | Hosting, discovery with verified counts, relays, identity, player safety, developer ecosystem (section 18) |
 | "Do not require thousands of bots at every milestone" | Continuous scale track from F2 with budgets enforced as CI tests (section 19.2) |
 | No legal or publisher risk listed | At the top of the risk register; legal review in F0 (sections 20, 21) |
-| Implementation language left to a future decision record | DR-001: Rust for the server, protocol, bots, client networking core, and adapter logic; a minimal C++ shim wrapped by Rust; thread-affinity, interface, and panic rules; explicit non-claims; F0 spike and fallback (Appendix A) |
+| Implementation language left to a future decision record | DR-001: Rust for the server, protocol, bots, client networking core, and adapter logic; a minimal C++ shim wrapped by Rust; thread-affinity, interface, and panic rules; explicit non-claims; F0 spike and fallback ([DR-001](decisions/DR-001-implementation-languages.md)) |
 
 The resulting priority is: prove engine access, prove shared-state correctness, and prove interactive fidelity, while building the server core for 2,048 players from the start and checking it continuously. Then build safe resources, durable gameplay, and the hosting platform, and certify capacity step by step.
 
 ## Appendix A. Decision records
 
-### DR-001: Implementation languages and code layout
+Each decision record is its own file in [`docs/decisions/`](decisions/README.md):
 
-| Field | Value |
-|---|---|
-| Status | Proposed |
-| Date | 2026-12-05 |
-| Decides | Languages for the server core, shared protocol, client networking core, engine adapter, and tooling |
-| Validation gate | F0 spike (below); confirmed by the F2 scale track |
-
-**Context.** The language choice is driven by requirements elsewhere in this plan, not by raw speed. A well-built server in Rust or C++ performs about the same; the large gains come from architecture (sections 4, 8, 9). The requirements that do separate languages:
-
-- **Untrusted input on both sides.** Thousands of public servers parse packets from strangers, and players' clients parse data from servers they have no reason to trust (section 18.4). A memory-safety bug in a parser can become remote code execution on a server or on a player's PC.
-- **A multi-threaded pipeline** with one writer and many readers of immutable views (section 4.1). Its correctness should be enforced by the compiler, not by convention.
-- **Predictable tail latency** at 30 Hz with large heaps. Garbage-collector pauses show up as tick spikes at the 99th percentile.
-- **One self-contained server binary** (section 18.1) and **parser fuzzing** (section 12.2).
-- **One codec for the server, the bots, and the client**, so the load tests in section 19.2 exercise exactly what players run.
-
-**Decision.**
-
-| Component | Language | Reason |
+| Record | Decides | Status |
 |---|---|---|
-| `dotsix-protocol`: schemas, bit-packing, ghost tables, delta codec | Rust | Shared by the server, bots, and client as an ordinary Rust crate |
-| `dotsix-server`: tick pipeline, world, relevance, scheduling | Rust | Memory safety on untrusted input; data races are compile errors |
-| `dotsix-bots`: headless load generator | Rust | Reuses the real codec and protocol state machines |
-| `dotsix-client-core`: packet parsing, interpolation, prediction buffers | Rust | Everything that parses network data on a player's PC is memory-safe |
-| `dotsix-adapter`: state sampling, batching, apply scheduling, entity budget | Rust | Adapter logic stays in safe Rust; only the shim below touches engine conventions |
-| `dotsix-engine-shim`: hooks, virtual calls, engine-specific layouts | C++, wrapped by the Rust adapter | Only where the engine's C++ conventions make Rust impractical; as small as possible |
-| Gameplay scripting | Lua (Luau dialect), embedded with `mlua`; see DR-002 | Accessible without compiling native code; small per-resource footprint; sandboxed and interruptible |
-| Web administration panel and UI tooling | TypeScript | Browser-native |
-
-**Alternatives considered.**
-
-| Alternative | For | Against | Outcome |
-|---|---|---|---|
-| C++ throughout | One language with the adapter; largest pool of GTA modding developers; FiveM precedent | Memory-safety bugs in untrusted parsers on servers and clients; thread safety only by convention; heavier build and dependency tooling | Rejected for networked code; kept for the engine shim |
-| C# (.NET) server | Productive; large community; good throughput | Garbage-collector tail latency at this heap size and tick rate; still needs a native client core | Rejected for the core; possible later as a scripting language through WebAssembly |
-| Go server | Simple concurrency; good for I/O services | Garbage collector; less control over memory layout and SIMD | Rejected for the core; acceptable for separate platform services such as discovery |
-| Zig | Fine-grained control; easy C interop | Pre-1.0 language and small ecosystem | Rejected for now |
-
-**Consequences and rules.**
-
-- **Foreign-function boundary.** The Rust client library hosts the logic and calls the C++ shim through a plain C interface, with bindings generated by `bindgen`. No Rust types or C++ classes cross it. Buffer ownership is explicit in every function. Component reads and writes are batched per frame, never per entity field. See the Rustonomicon's [FFI chapter](https://doc.rust-lang.org/nomicon/ffi.html).
-- **Engine objects in Rust.** Wrappers for engine handles and pointers are neither `Send` nor `Sync`, so the compiler confines them to the game thread. Handles are revalidated each frame, because the engine may free objects at any time. Engine callbacks into Rust go through trampolines that check thread and lifetime. This boundary is the audited `unsafe` surface of the client.
-- **Panics.** Decoders never panic on untrusted input; they return errors, and fuzzing enforces this. A panic must not unwind across the C interface: since Rust 1.81 that aborts the process. Every callback and exported function catches panics and returns an error code, so the client can disconnect cleanly instead of crashing the game. On the server, a broken internal invariant fails fast and writes a crash report.
-- **`unsafe` code** is confined to named modules for I/O, SIMD, and the foreign-function interface. Each module documents its invariants and gets dedicated review. All other crates use `#![forbid(unsafe_code)]`.
-- **Game state as indices.** Entities and relationships are dense arrays and indices (section 4.2), not reference graphs, which avoids fighting the borrow checker and is the cache-friendly layout anyway.
-- **Toolchain.** A pinned stable Rust version (`rust-toolchain.toml`) and a stated minimum supported version. The client builds with the Windows MSVC target. The server builds for Linux (static musl build to evaluate) and Windows. Allocators such as mimalloc or jemalloc are evaluated alongside per-tick arenas.
-- **Contributors.** Engine reverse-engineering specialists work in the C++ shim and don't need Rust. Contributor documentation covers the boundary, and the workspace is split into crates to keep incremental builds fast.
-
-**What this decision does not claim.** Rust manages memory without a tracing garbage collector, and safe Rust rejects many memory and [concurrency](https://doc.rust-lang.org/book/ch16-00-concurrency.html) mistakes at compile time. It does not by itself produce a fast server. Allocations, locks, embedded script runtimes, and foreign code can still stall a tick, and a Rust server with excessive locking and allocation can perform worse than a carefully designed C++ one. The gains come from the architecture this plan already requires:
-
-- spatial queries instead of scans (section 8.1)
-- contiguous component storage (section 4.2)
-- reusable packet buffers (section 4.2)
-- shared serialization (section 9.3)
-- one writer with parallel work on consistent snapshots (section 4.1)
-- bounded work for scripts, assets, database calls, and queues (sections 14.5, 17.2)
-
-Rust makes those choices safer to implement; it doesn't make them for you. Choosing Rust also does not improve GTA VI's rendering performance, and it doesn't establish any player count. The language stays justified only while measured tick latency, CPU, memory, bandwidth, and client frame time meet the budgets in section 10.1.
-
-**Evidence to collect (F0 spike).**
-
-1. Build the Rust client library as a DLL that links a minimal C++ shim compiled with MSVC, loaded into a test host process. Round-trip entity snapshots through `dotsix-protocol` and the shim, check the thread-affinity and panic rules, and measure call overhead per batch.
-2. Fuzz the decoder with `cargo-fuzz` for a fixed CPU-hour budget. Pass criterion: zero crashes, and every malformed input returns an error.
-3. Build a pipeline skeleton: world writer plus parallel per-client phases (`rayon`) with 2,048 synthetic clients. Record per-phase time and confirm that parallel phases take no locks on world state.
-4. Optionally, benchmark the hot encode loop against a minimal C++ equivalent. Accept parity within about 20%; anything worse points to a design problem, not the language.
-5. Produce server binaries for Linux and Windows and record size, startup time, and idle memory.
-6. Load Luau through `mlua` with 300 trivial resources and record memory (the first step of the DR-002 benchmark).
-
-**Fallback.** If Rust cannot host the client side inside the game process, first invert the arrangement: a C++ host calls the Rust protocol and client core as a static library. If that also proves impractical, for example because of build or runtime conflicts, keep Rust for the server and bots. Then generate a C++ codec for the client from the same schemas, kept in sync by shared test vectors run in CI on both implementations. The server-side decision does not depend on the client-side one.
-
-**Next gate.** F0 exit requires the spike results recorded in this record. The F2 scale track confirms the pipeline under load.
-
-### DR-002: Gameplay scripting language
-
-| Field | Value |
-|---|---|
-| Status | Accepted (project decision, 2026-12-05) |
-| Decides | The language community resources use for gameplay logic on server and client |
-| Validation gate | 300-resource benchmark during F4; budgets confirmed by the scale track |
-
-**Decision.** Gameplay scripts are written in Lua, using the [Luau](https://luau.org/sandbox) dialect, embedded in the Rust host through `mlua`. TypeScript/HTML/CSS remains the language for browser UI, the web administration panel, and tooling. There is one scripting language for gameplay at launch.
-
-**Why Lua, and why the Luau dialect.**
-
-- **Community fit.** Most existing FiveM resources and their authors use Lua, so the platform starts with the largest pool of people who can write gameplay code. No compile step is needed.
-- **Many small VMs.** Lua VMs are small, so one VM per resource stays affordable with the hundreds of resources large servers run (section 14.1).
-- **Sandboxing.** Luau was built to run untrusted user code. Its sandbox mode makes the standard library read-only and omits unsafe functions.
-- **Time budgets.** Luau's interrupt callback lets the host stop a resource that exceeds its CPU budget (section 14.5). Stock Lua can only approximate this with count hooks.
-- **Types and tooling.** Luau's gradual type checker lets the SDK ship generated type definitions, and editor tooling exists, such as the luau-lsp language server and the StyLua formatter.
-- **Performance headroom.** Luau's interpreter is fast, and its optional native code generation can be evaluated for hot scripts.
-
-**Alternatives considered.**
-
-| Alternative | Outcome |
-|---|---|
-| TypeScript on V8 | Rejected for gameplay. Strong ecosystem, but each isolate costs far more memory, and sharing isolates between resources weakens isolation. Kept for UI and tooling. |
-| Stock Lua 5.4 (closest to FiveM's Lua) | Rejected as the primary runtime. Less built-in sandboxing, no interrupt callback, and no type checker. Kept as the fallback below. |
-| LuaJIT | Rejected. Fast, but it targets Lua 5.1 semantics, its JIT is restricted on some platforms, and sandboxing and interruption are harder. |
-| C# or other compiled languages | Deferred. Possible later through WebAssembly with fuel metering, under a separate decision record. |
-
-**Consequences and rules.**
-
-- **One VM per resource.** Each resource gets its own Luau state with a memory limit, the read-only sandboxed standard library, and no file, process, or raw network access. Capabilities come only from the host API (section 14.2).
-- **Budgets.** The interrupt callback enforces CPU budgets per tick (warning, then stop), and a per-VM allocator limit enforces memory. Both feed the resource profiler (section 17.1).
-- **Asynchronous calls.** Database, HTTP, and other slow host calls yield the calling coroutine, and the scheduler resumes it with the result. No host call blocks the world writer.
-- **Threading.** A VM runs on one thread at a time. The scheduler places resource VMs on the script worker pool (section 4.1). Synchronous hooks such as validators run under a tighter budget.
-- **Types.** Luau type definitions are generated from the shared schemas with every SDK release, and the public compatibility suite type-checks reference resources (section 18.5).
-- **Migration.** Luau derives from Lua 5.1 with extensions, while FiveM uses a Lua 5.4 variant, so existing scripts are not drop-in. Ship a migration guide that maps common FiveM patterns, such as threads with waits and events, onto the SDK's scheduler and event APIs.
-
-**Evidence to collect (F4 benchmark).**
-
-1. 300 resources loaded: idle and active memory per VM, startup time, and hot-reload time.
-2. Host-call overhead for common API calls, such as spatial queries, state reads, and event dispatch.
-3. Interrupt latency: time from budget overrun to the resource being stopped.
-4. A reference roleplay-style workload at 2,048 bots, with script CPU measured per resource and per function.
-
-The results set the per-resource budgets in section 10.1.
-
-**Fallback.** If Luau cannot meet the budgets or cannot be embedded reliably, switch to stock Lua 5.4. Use count hooks for time budgets, custom environments for sandboxing, and the same host API. Gameplay scripts then port with small changes, mostly removing type annotations.
-
-### DR-003: Server tick pipeline and concurrency
-
-| Field | Value |
-|---|---|
-| Status | Accepted (project decision, 2026-12-06); skeleton results below, F2 confirmation pending |
-| Date | 2026-12-06 |
-| Decides | How the section 4.1 pipeline is built: threads, how tick views are published, how phases hand off work, the order of the Apply phase, how deltas find their baseline, and what happens on overrun |
-| Validation gate | Pipeline skeleton at 2,048 synthetic clients (DR-001 spike item 3, backlog item 4); confirmed by the F2 scale track |
-
-**Context.** Section 4.1 fixes the shape of the pipeline: one logical writer, an immutable view sealed each tick, parallel readers, and only Apply and Seal serial. It does not say how a view is published without copying the world, which threads run which phases, how phases of consecutive ticks overlap without locks, or how the encoder finds the state a client has acknowledged. Those choices are hard to change once scripts and gameplay code depend on them, so they are recorded here before the skeleton is built.
-
-The forces:
-
-- **Serial work must scale with changes, not population** (invariants 9 and 10). Apply and Seal get at most about 25% of the tick at design load, which is about 8.3 ms at 30 Hz.
-- **Parallel phases take no locks on world state** (section 4.1), and DR-001 wants that enforced by the compiler.
-- **Framework CPU is at most 50 µs per player per tick** in total, about 100 ms of CPU per tick at 2,048 players, so roughly 3 of 32 hardware threads (section 10.1).
-- **No steady-state heap allocation** per packet or per entity update (section 4.2).
-- **The same binary** serves 32 players on 2 vCPUs and 2,048 players on 32 threads.
-- **The transport is still open** (section 9.1), so the pipeline must not depend on a particular transport's threading model.
-
-**Decision.**
-
-*1. Threads.* Four kinds of thread, each pool sized from the host and overridable in configuration:
-
-| Thread | Count (default) | Runs | Never does |
-|---|---|---|---|
-| World writer | 1 | Tick timer, phase 2 Apply, phase 3 Seal, synchronous script hooks under a hard budget | Socket I/O, encoding, database calls, waiting on other phases |
-| Network I/O | 1 per 4 cores, at least 1, at most 8 | Phase 1 Ingest and phase 7 Send for the connections it owns; batched system calls (section 9.6) | Touching world state |
-| Script workers | Configured share of cores, at least 1 | Phase 4: Luau VMs, each pinned to one worker and moved between workers only between ticks | Touching world state except through the sealed view and command buffers |
-| Compute pool (`rayon`) | Remaining cores, at least 1 | Phases 5 and 6, partitioned by client | Blocking |
-
-A connection belongs to one I/O thread for its lifetime. If the chosen transport needs an async runtime, that runtime lives only on the I/O threads; with a sans-I/O library such as `quinn-proto`, the I/O threads drive it directly. On a 2-vCPU host the pools oversubscribe the cores and the operating system schedules them; the phase structure does not change.
-
-*2. Tick views.* Seal publishes an `Arc<TickView>`: dense component columns (section 4.2), the tick's dirty set, the spatial index changes, and for every entity a **last-changed tick per field group** (for example motion, appearance, vehicle state). Readers hold the `Arc` for as long as they need the view. Because `TickView` has no interior mutability, the compiler rules out writes from parallel phases.
-
-Views come from a pool of three buffers: one being read by tick N's parallel phases, one being sealed for tick N+1, and one spare. A buffer returns to the pool when its last `Arc` is dropped. Seal brings a recycled buffer up to date by copying only the rows named in the dirty sets of the ticks it missed, so Seal is proportional to changes. If no buffer is free because a reader still holds an old view, Seal allocates a fourth buffer and records an overrun. That is a bounded fallback, never a wait.
-
-*3. Deltas and baselines (amends section 4.2).* Per ghost, the server records the newest tick the client has acknowledged as usable. A state entry for that ghost carries every field group whose last-changed tick is newer than the acknowledged tick, with full quantized values, and omits the rest. The client applies an entry only if it is newer than the state it holds (section 6.1). Since the client acknowledges only state it has applied, the fields omitted from an entry are already correct on the client (invariant 5). A lost packet needs no retransmission: the acknowledged tick does not advance, so the next entry carries the same fields again with newer values. After a spawn, the acknowledged tick is the tick of the spawn record's initial state.
-
-This makes the shared ring of past values in section 4.2 unnecessary: the encoder needs only which fields changed since the client's baseline, not their old values. The encoded form of an entity depends only on (entity, field mask, precision tier), so the shared encoding cache (section 9.3) holds at most 2^g variants per entity per tick for g field groups. A history ring returns only if coding values relative to the baseline, such as small position offsets, proves worthwhile in the section 9.5 measurements.
-
-Per client, the server keeps a bounded window of sent packets, each listing its tick and the ghosts it carried. When a packet is acknowledged, each of those ghosts advances its acknowledged tick. Packets older than the window count as lost. With a 64-packet window and 255 entries per packet this is about 32 KB per client, within the 1 MB budget.
-
-*4. Handoffs between phases.* Every handoff is a bounded, lock-free queue of batches, and every batch is tagged with the tick that produced it:
-
-| From → to | Carries | When full |
-|---|---|---|
-| I/O → writer | Validated world proposals: movement samples, gameplay commands, creation requests | Ingest drops the newest optional proposals for that connection and counts them; lifecycle and authority traffic has reserved capacity (section 17.2) |
-| I/O → client slot | Replication traffic: state acknowledgments, spawn readiness, despawn acknowledgments | Bounded per client; overflow disconnects the client, because a well-behaved client cannot overflow it |
-| Scripts → writer | One command buffer per resource per tick | Over-budget resources are stopped by the DR-002 rules; the queue is sized for the configured resource count |
-| Compute → I/O | Encoded datagrams per connection | Encoding for that connection skips the tick and records a deadline miss |
-
-Each client's replication state (ghost allocator, acknowledged ticks, sent-packet window, priority accumulators, relevant set) lives in a client slot that phase 5 and 6 workers borrow mutably, one slot per task. Client slots are never shared between tasks, so no locks are needed.
-
-*5. Apply order.* Apply drains its inputs in a fixed order, and changes later in the order see the results of earlier ones:
-
-1. Authority commits and lease expiry (section 7.3), so proposals are checked against current epochs.
-2. Client proposals, grouped by entity, in the order they arrived on each connection.
-3. Script command buffers, ordered by source tick, then resource load order, then command sequence.
-4. Completions of asynchronous work: persistence outcomes and finished host calls.
-5. Destruction and despawn, last, so nothing earlier in the same Apply can refer to an entity that has already gone.
-
-*6. Overlap and overrun.* Tick N+1's Apply and Seal run while tick N's scripts, relevance, encoding, and sending are still in progress. When a stage finishes tick N and both N+1 and N+2 are already sealed, it skips to N+2 and counts a deadline miss. Relevance and encoding may skip, because state is always superseded. Scripts never skip: a late command buffer is applied at the next Apply, ordered by its source tick. If the writer itself overruns, the next tick starts at once without trying to catch up: the server does not integrate physics, so a skipped tick number simulates nothing. Repeated overruns trigger the section 17.2 overload policy. Time dilation stays excluded.
-
-*7. Storage, memory, and metrics.* The world store is a small purpose-built column store, not a general ECS crate. Per-tick scratch memory uses arenas reset at the tick boundary; datagrams and command buffers come from pools. Each phase records its time per tick in a fixed-size histogram, together with queue depths, overruns, deadline misses, and per-client encode time, which are the section 17.1 metrics.
-
-**Alternatives considered.**
-
-| Alternative | For | Against | Outcome |
-|---|---|---|---|
-| Single-threaded world loop | Simplest; no concurrency bugs | Cannot reach 2,048 players; section 4.1 rejects it | Rejected |
-| Shared world behind a read-write lock | Easy to start with | Writer starvation and contention at scale; breaks the no-locks rule | Rejected |
-| Async tasks per client on `tokio` for every phase | One runtime; familiar | Per-task scheduling overhead, poor cache locality for column scans, and CPU budgets that are hard to attribute | Rejected for CPU phases; allowed on I/O threads if the transport needs it |
-| General ECS (`bevy_ecs`, `hecs`) as the world store | Mature storage and schedulers; `bevy_ecs` already tracks change ticks | No immutable snapshot that outlives the tick, so phases of consecutive ticks cannot overlap; less control over Seal cost | Rejected for the world store; may be reused in the stand-in client (backlog item 11) |
-| Persistent data structures (for example `im`) for views | Structural sharing makes snapshots cheap | Pointer chasing and allocation on every change; slow column scans | Rejected for hot components; may suit large, rarely changing script state |
-| Actors per entity or per region | Natural isolation | Message overhead on every interaction and hard cross-actor ordering; regions are deferred (section 17.3) | Rejected |
-| Per-entity history ring for deltas (section 4.2 as drafted) | Allows value-relative coding | Copies values every tick and needs memory per revision; field-mask entries don't need old values | Replaced by last-changed ticks; returns only with value-relative coding |
-
-**Consequences and rules.**
-
-- Scripts see world changes one tick late, as section 4.1 already states. Synchronous hooks run on the writer with a restricted API and a hard budget.
-- The baseline is per ghost and implicit. `StatePacket.baseline` was removed from `dotsix-protocol` with the skeleton; absent fields mean "unchanged since your acknowledged state of this entity".
-- A view held too long costs memory, not correctness. Holding one is a measured overrun, so a slow phase shows up in metrics instead of blocking the writer.
-- Phase 2 can later be split across independent spatial partitions inside the process (section 4.1), because Apply's order is defined per entity group, not globally.
-- The world store and view types are server-internal. The script host and the replication layer see only `TickView` reads and command buffers, so the store can change without changing the SDK.
-
-**What this decision does not claim.** It does not show that 2,048 players fit in the budgets. It records a design whose serial cost should scale with changes, and the skeleton below is what tests that. The thread counts are starting points. The three-buffer pool assumes no parallel phase runs more than about one tick behind, which the skeleton has to confirm under load.
-
-**Evidence to collect (pipeline skeleton).**
-
-1. `dotsix-server` with the four thread kinds, three-buffer views, and the queues above, driving synthetic entities and 2,048 synthetic clients that use the real `dotsix-protocol` messages over loopback queues (no sockets yet).
-2. Workloads: dispersed movement with 10,000 entities and 5% of them changing per tick, and a hot spot with 500 entities in one cell.
-3. Measured per phase at p50, p95 and p99: Apply plus Seal must stay at or below 25% of the tick, and total framework CPU at or below 50 µs per player per tick.
-4. Repeated at 256, 512, 1,024 and 2,048 clients at fixed density, to flag cost growing faster than linear (section 19.2).
-5. A counting global allocator in the benchmark confirms zero heap allocations per tick in steady state.
-6. View pool behavior: how often a fourth buffer is needed, and how far behind each phase runs.
-
-**Skeleton results (2026-12-06).** Measured with `cargo run --release -p dotsix-bench --bin skeleton` on one desktop: Intel Core i7-12700K (12 cores, 20 threads), 32 GB, Windows 11. The server ran with 4 I/O threads and 10 compute threads. The bots ran on 4 threads of the same machine. The transport is an in-process loopback, so Ingest and Send include decoding and routing but no system calls, encryption, or transport framing. There is no shared encoding cache yet: every client encodes its own entries. Each run lasted 10 seconds at 30 Hz plus 2 seconds of settling. Density was fixed: 10,000 NPCs over 4 × 4 km at 2,048 clients, scaled down with the client count, with 5% of NPCs changing per tick. Every player moved every tick.
-
-| Clients | Apply + Seal p99 (share of tick) | Framework CPU per player per tick | Cores used | Relevance / encode p99 (wall) | Downstream per player | Allocations per tick (phases 5–6 / I/O) |
-|---:|---:|---:|---:|---:|---:|---:|
-| 256 | 107 µs (0.3%) | 13.7 µs | 0.10 | 0.76 / 0.73 ms | 53 kbps | 696 / 563 |
-| 512 | 162 µs (0.5%) | 16.0 µs | 0.25 | 1.10 / 0.86 ms | 56 kbps | 1,411 / 1,094 |
-| 1,024 | 254 µs (0.8%) | 16.4 µs | 0.50 | 1.94 / 1.36 ms | 58 kbps | 2,827 / 2,149 |
-| 2,048 | 476 µs (1.4%) | 18.9 µs | 1.15 | 4.06 / 2.72 ms | 60 kbps | 5,689 / 4,270 |
-| 2,048, hot spot | 568 µs (1.7%) | 18.5 µs | 1.12 | 3.23 / 2.46 ms | 67 kbps | 6,119 / 4,291 |
-
-The hot-spot run adds 500 NPCs in one 128 m cell, with 256 of the players starting within 100 m of it.
-
-What the numbers show:
-
-- **Serial phases:** Apply plus Seal stay under 2% of the tick against the 25% budget, and grow with changes, not population.
-- **Framework CPU** is under 19 µs per player per tick against the 50 µs budget. Per-player cost rose 38% from 256 to 2,048 clients at fixed density, so growth is slightly faster than linear. The scale track has to explain this (cache effects are the first suspect) before linearity is claimed.
-- **Overlap:** in every run there were no overruns, no skipped views, coordinator lag of 0 ticks, and no extra view buffers. The three-buffer assumption held at this load.
-- **Allocation (evidence item 5) is not met.** The writer allocates about 6 times per tick. Phases 5–6 allocate about 2.8 times per client per tick and I/O about 2.1, mostly per-datagram buffers, outbound batches, and decoded acknowledgments and reports. Pooled buffers are the next step.
-- **Join burst:** the largest relevance time, about 12 ms, came on the first tick, when every client ran a full refresh at once instead of the staggered tenth per tick. That is a mass-join burst, still inside the tick.
-- **Consistency:** at the end of every run, every bot held exactly the server's bindings, and every bound entity's motion matched the final view within quantization error. There were zero decode or protocol errors and nothing was dropped from a queue.
-
-**Follow-up results (2026-12-06).** Three changes followed the findings above:
-
-- **Shared encoding cache.** After Relevance, one parallel pass encodes every entity changed since the last processed view, one code per field group. Each client's packet copies those codes for the groups it needs, so any field mask is assembled from at most three codes and no per-mask variants are stored. The packets are byte-identical to per-client encoding, which a protocol test checks.
-- **Recycled buffers.** Outbound packets, inbound batches, motion-report batches, and script command buffers come back to the thread that fills them once they are emptied. Ingest decodes into reused messages, and acknowledgments travel inline instead of in their own allocation. Each client keeps its sent-packet bindings in one ring rather than one list per packet.
-- **Bound-only iteration.** Relevance and Encode visit only a client's bound ghost indices, about 141 at this density, instead of all 1,024.
-
-The machine was noisier on this day than when the first table was measured: `main` measured 26 to 29 µs per player per tick at 2,048 clients, against 18.9 µs in the first table. Only back-to-back runs are compared below.
-
-| Measure, 2,048 clients, 10 s runs | `main` | Follow-ups |
-|---|---:|---:|
-| Framework CPU per player per tick, two alternating pairs | 28.2, 29.4 µs | 11.9, 12.3 µs |
-| Allocations per tick, server only | about 10,000 | 3.8 (last 20 s of a 40 s run) |
-
-The CPU gain comes mostly from bound-only iteration. The cache alone saved little, because quantization was never the main cost of encoding; it matters more as clients share more entities.
-
-**Allocation (evidence item 5) is nearly met.** Over the last 20 seconds of a 40-second run at 2,048 clients, the server allocated 3.8 times per tick: 2.6 in Seal, 1.2 in phases 5–6, and almost none in I/O or scripts. Over the second half of a 10-second run the figure was 14, so the remainder is buffers still growing toward their high-water marks, mainly per-cell lists in the view buffers. It falls with run length. Copies handed to the loopback transport, about 2,100 per tick, are counted separately, because a socket send copies into the kernel instead of allocating.
-
-**Per-player cost growth is mostly the test machine.** The i7-12700K mixes performance and efficiency cores, and pairs of hardware threads share a core. Per-client times are measured on whichever thread ran the client, so they rise as more of the machine is busy. Runs sized with `--threads 12` (2 I/O and 4 compute threads), at 256 and 2,048 clients, twice each:
-
-| Cores the process may use | 256 clients | 2,048 clients | Growth |
-|---|---:|---:|---:|
-| One hardware thread per performance core | 6.3, 6.4 µs | 7.0, 7.0 µs | +10% |
-| All 20 hardware threads | 8.4, 7.4 µs | 10.3, 10.2 µs | +30% |
-
-With default sizing on all 20 threads (4 I/O and 10 compute threads), growth was +107%: 7.2 µs at 256 clients against 14.9 µs at 2,048. On one hardware thread per performance core, the remaining growth is about 10%, mostly in Encode (+28%), consistent with the clients' combined state outgrowing the cache. The F2 scale track should pin cores or use homogeneous machines before it judges linearity.
-
-These figures come from one machine, with loopback I/O and synthetic movement. They support the design but are not capacity claims (section 10.3).
-
-**Fallback.** If Seal is too expensive with three-buffer views, publish only the changed rows as an immutable per-tick change log, and let readers combine the log with a base view refreshed less often. If phase 2 exceeds its share, split it by spatial partition as section 4.1 allows. If the compute pool causes scheduling jitter, replace `rayon` with fixed worker threads, each owning a range of client slots.
-
-**Next gate.** The skeleton results are recorded in this record before gameplay features are built on the pipeline (backlog item 4). The F2 scale track confirms them nightly.
-
-### DR-004: Transport
-
-| Field | Value |
-|---|---|
-| Status | Accepted (project decision, 2026-12-06): quinn |
-| Date | 2026-12-06 |
-| Decides | The library under the section 9.1 channels: what carries unreliable state and reliable lifecycle traffic, how sessions are secured, and how the I/O threads drive it |
-| Validation gate | The `dotsix-transport-bench` results below; confirmed with real sockets in the F2 scale track once bots run on separate machines (section 19.2) |
-
-**Context.** Section 9.1 asks for an established secure transport, benchmarked against the channel requirements, before the replication core depends on one. It names two classes: QUIC with RFC 9221 unreliable datagrams (quinn, msquic) and Valve's GameNetworkingSockets. Bots on separate machines (section 19.2) wait for this choice.
-
-**Benchmark.** `crates/dotsix-transport-bench` runs server, clients, and an optional lossy UDP relay as separate processes, so the server's CPU and memory are its own. The workload copies the pipeline skeleton's measurements (DR-003). Each tick, every client gets a 250-byte unreliable state message and sends a 27-byte one. Once a second per client, the server sends a 24-byte reliable lifecycle message, and the client echoes it on the reliable channel. At 2,048 clients that is about 127,000 messages per second at the server, inside section 9.1's 50,000–100,000 packets-per-second range once acknowledgments are counted.
-
-- **quinn:** 0.11 with rustls on aws-lc-rs. It runs TLS 1.3 with a certificate the clients pin and a post-quantum hybrid key exchange, on a `tokio` runtime with 4 workers and a few tasks per connection.
-- **GameNetworkingSockets:** 1.6.1, behind a small C++ shim (DR-001). One polling thread uses a poll group and batched `SendMessages`, while the library's service thread does the socket work. Sessions are encrypted but **not authenticated**: the open-source library authenticates only through its own certificate authority, which the benchmark does not set up.
-
-Reproduction: `tools/gns/README.md`. Raw results: `docs/transport-bench/*.jsonl`.
-
-**Results, Linux.** Docker Desktop's WSL2 virtual machine on the i7-12700K (20 hardware threads), with server and clients on one host, 15-second windows.
-
-| Run | Connected | Join | Server cores | CPU per message | Memory per connection | State latency p50 / p99 | Reliable RTT p50 / p99 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| GNS, 512 | 512 | 0.4 s | 0.28 | 8.8 µs | 19 KiB | 3.0 / 9.3 ms | 5.2 / 13 ms |
-| quinn 4 endpoints, 512 | 512 | 0.3 s | 0.55 | 17.3 µs | 85 KiB | 0.09 / 0.41 ms | 0.16 / 0.62 ms |
-| GNS, 1,024 | 1,024 | 0.6 s | 0.30 | 4.7 µs | 16 KiB | 3.4 / 13 ms | 5.6 / 41 ms |
-| quinn 4 endpoints, 1,024 | 1,024 | 1.1 s | 0.65 | 10.3 µs | 76 KiB | 0.09 / 0.38 ms | 0.15 / 0.50 ms |
-| GNS, 2,048 | 2,048 | 0.8 s | 0.61 | 4.8 µs | 14 KiB | 6.1 / 101 ms | 10 / 145 ms |
-| quinn 4 endpoints, 2,048 | 2,048 | 1.0 s | 1.14 | 9.0 µs | 76 KiB | 0.12 / 0.79 ms | 0.23 / 1.1 ms |
-| quinn 1 endpoint, 2,048 | 1,790 | 16 s | 1.19 | 10.7 µs | 72 KiB | 0.11 / 0.68 ms | 0.36 / 1.1 ms |
-
-Through the lossy relay, at 256 clients:
-
-| Path | Backend | State delivered | Reliable delivered | Reliable latency p50 / p99 | Server CPU per message |
-|---|---|---:|---:|---:|---:|
-| 2% loss, 25 ± 5 ms each way | GNS | 98.0% | all | 30 / 166 ms | 5.5 µs |
-| 2% loss, 25 ± 5 ms each way | quinn | 98.0% | all | 28 / 120 ms | 17.5 µs |
-| 5% loss, 50 ± 10 ms each way | GNS | 94.9% | all | 58 / 266 ms | 5.7 µs |
-| 5% loss, 50 ± 10 ms each way | quinn | 95.0% | all | 57 / 211 ms | 18.3 µs |
-
-What the numbers show:
-
-- **CPU and memory:** GameNetworkingSockets used about half quinn's CPU per message, and a fifth of its memory per connection. Both fit easily: at 2,048 clients quinn took 1.14 cores against the roughly 3-core framework budget of section 10.1, and both stay far below 1 MB per player. The memory comparison flatters GameNetworkingSockets slightly, since it skips certificate authentication.
-- **Latency:** quinn delivers as soon as data arrives: 0.1 ms median on loopback, under 1 ms at p99. GameNetworkingSockets is poll-driven, so its latency follows the polling loop (1 ms sleeps here). Its p99 at 2,048 clients was 101 ms, a tail the 30 Hz pipeline would feel.
-- **Loss:** both delivered every reliable message, in order, at 2% and 5% loss. Unreliable state was lost in proportion to the path, with no reliable backlog. quinn's reliable tail recovered faster (120 vs 166 ms p99 at 2%; 211 vs 266 ms at 5%).
-- **Join waves:** with all 2,048 clients connecting at once, quinn with one endpoint (one UDP socket and driver task) lost 258 handshakes, and joining took 16 seconds. Four endpoints joined every client in about one second. GameNetworkingSockets joined 2,048 in 0.8 s.
-- **Relay compatibility:** both ran unchanged through a plain UDP forwarder that hides the server's address. That is the shape of the section 18.3 relay; the traffic stays encrypted end to end.
-- **Batched I/O (section 9.6):** `strace` at 512 clients showed:
-  - quinn receives with `recvmmsg`, many datagrams per call, and sends one packet per `sendmsg`. Each connection sends its own small packet per tick, so there is nothing to coalesce.
-  - GameNetworkingSockets uses one `recvmsg` per packet.
-  - quinn made about 12 times as many `futex` calls, the cost of `tokio` task hand-offs.
-- **Windows:** at 2,048 clients with the load generator on the same host, GameNetworkingSockets failed to join in time (70 s) and lost most traffic. quinn joined and delivered everything, but upstream latency built up to seconds. Below 1,024 clients quinn was clean apart from latency tails. A Windows server at design load is not validated for either library. Since community hosts often run Windows, this needs its own test on a separate load generator.
-
-**Decision.** Use quinn.
-
-1. **Security fits section 9.1.** QUIC with TLS 1.3 gives authenticated sessions, encryption, replay protection, address validation (Retry tokens and an anti-amplification limit), standard congestion control with pacing, and path MTU discovery, all from one maintained implementation. Getting authentication from GameNetworkingSockets means running its own certificate authority. Its relay network is Steam's.
-2. **It is Rust (DR-001).** No native toolchain is needed for the server, the bots, or the client networking core. Building GameNetworkingSockets on Windows took about 25 minutes through vcpkg: protobuf, abseil, and OpenSSL. Using it from Rust needs an `unsafe` boundary, and every client would ship it.
-3. **Its cost fits the budget,** and the remaining gap is in quinn's async layer, not in QUIC. The `futex` counts point at `tokio` hand-offs. DR-003 already allows driving `quinn-proto` directly on our own I/O threads, which removes them.
-4. **Latency and loss recovery are better.** quinn delivers immediately, and its reliable tail under loss was shorter.
-
-Integration rules:
-
-- One quinn endpoint per I/O thread, so a connection belongs to one I/O thread for life (DR-003).
-- State goes in RFC 9221 datagrams; lifecycle in one reliable stream per ordering domain (section 9.1).
-- Connection admission is paced, so a join wave cannot flood a handshake driver.
-
-msquic was not measured. It is the same protocol class through a C library, so it would bring GameNetworkingSockets' integration costs without its CPU advantage being known.
-
-**Consequences.**
-
-- The transport costs about 9 µs of CPU per message at 2,048 clients, until the `quinn-proto` driver is measured. Section 10.1's CPU budget includes it.
-- The 1,200-byte datagram budget (section 9.1) is a QUIC datagram payload. The skeleton's state packets fit.
-- Distributed bots (section 19.2) can now be built on quinn.
-
-**Fallback.** If driving `quinn-proto` directly does not bring transport CPU within the framework budget at 2× design load, or if Windows hosting cannot be made to work with quinn, benchmark GameNetworkingSockets with its certificate authority set up, and msquic, at that load before switching. The section 9.1 channel abstraction keeps either switch below the replication core.
-
-**Next gate.** Run quinn on separate client machines in the F2 scale track. Measure the `quinn-proto` driver against the async layer, and Windows hosting with an external load generator.
-
-**Follow-up (2026-12-06).** Bots now run over quinn in separate processes (section 19.2). With the pipeline at 2,048 players, the transport and its hand-off cost 26–36 µs per player per tick, against 10–16 µs for the pipeline phases, so the `quinn-proto` driver is the priority. That run also found Windows power throttling of background processes, which the server must opt out of (section 19.2).
+| [DR-001](decisions/DR-001-implementation-languages.md) | Implementation languages and code layout | Proposed |
+| [DR-002](decisions/DR-002-gameplay-scripting-language.md) | Gameplay scripting language | Accepted (project decision, 2026-12-05) |
+| [DR-003](decisions/DR-003-server-tick-pipeline.md) | Server tick pipeline and concurrency | Accepted (project decision, 2026-12-06); skeleton results recorded, F2 confirmation pending |
+| [DR-004](decisions/DR-004-transport.md) | Transport | Accepted (project decision, 2026-12-06): quinn |
