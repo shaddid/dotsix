@@ -48,6 +48,69 @@ pub struct ReplicationConfig {
     /// matching tier wins. Nearer entities, and the client's own, are sent
     /// every tick (L0).
     pub rate_tiers: [RateTier; 2],
+    /// Entities within this horizontal distance, now or at their predicted
+    /// closest approach within `lookahead` seconds, are protected: always
+    /// relevant even past `max_relevant`, sent every tick, and encoded
+    /// first (section 8.4). So are entities pinned to the client.
+    pub protect_radius: f32,
+    /// Seconds ahead an approach is predicted, from both entities' current
+    /// velocities. It should exceed the relevance refresh interval.
+    pub lookahead: f32,
+    /// Most protected entities for one client; must stay below the ghost
+    /// capacity. Past it, the nearest are kept.
+    pub max_protected: usize,
+}
+
+/// Smallest squared horizontal distance between two bodies over the next
+/// `horizon` seconds, both keeping their current velocities: `offset` is the
+/// other body's position relative to this one and `relative_velocity` its
+/// velocity relative to this one's.
+pub fn closest_approach_squared(
+    offset: [f32; 2],
+    relative_velocity: [f32; 2],
+    horizon: f32,
+) -> f32 {
+    let [x, y] = offset;
+    let [vx, vy] = relative_velocity;
+    let now = x * x + y * y;
+    let closing = -(x * vx + y * vy);
+    if closing <= 0.0 || horizon <= 0.0 {
+        // Still or moving apart: nearest now.
+        return now;
+    }
+    let time = (closing / (vx * vx + vy * vy)).min(horizon);
+    let (cx, cy) = (x + vx * time, y + vy * time);
+    (cx * cx + cy * cy).min(now)
+}
+
+/// An entity a client should hold, from a relevance refresh, packed so
+/// that sorting the keys puts the protected first, then the nearest (by
+/// predicted closest approach), then the lowest slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Want(u64);
+
+impl Want {
+    fn new(distance_squared: f32, slot: u32, protected: bool) -> Self {
+        // A non-negative float's bits order like the float.
+        let distance = u64::from(distance_squared.max(0.0).to_bits() & 0x7FFF_FFFF);
+        Self(u64::from(!protected) << 63 | distance << 32 | u64::from(slot))
+    }
+
+    fn slot(self) -> u32 {
+        self.0 as u32
+    }
+
+    fn protected(self) -> bool {
+        self.0 >> 63 == 0
+    }
+
+    fn distance_squared(self) -> f32 {
+        f32::from_bits((self.0 >> 32) as u32 & 0x7FFF_FFFF)
+    }
+
+    fn unprotected(self) -> Self {
+        Self(self.0 | 1 << 63)
+    }
 }
 
 /// One reduced-rate tier (section 8.4, L1).
@@ -60,6 +123,13 @@ pub struct RateTier {
 }
 
 impl ReplicationConfig {
+    /// Smallest share of a state packet left for unprotected entities
+    /// while protected ones are waiting: a quarter, so a crowd of protected
+    /// entities cannot freeze everything else.
+    pub fn unprotected_reserve_bits(&self) -> usize {
+        self.packet_budget_bits / 4
+    }
+
     /// Ticks between updates for an entity at this squared distance.
     pub fn period_at(&self, distance_squared: f32) -> u8 {
         self.rate_tiers
@@ -97,6 +167,10 @@ impl ReplicationConfig {
                     period: 4,
                 },
             ],
+            // Generous on purpose: protection must not be what limits play.
+            protect_radius: 50.0,
+            lookahead: 2.0,
+            max_protected: 512,
         }
     }
 }
@@ -331,6 +405,8 @@ struct Ghost {
     order_pos: u16,
     /// Ticks between state updates, from distance (section 8.4).
     period: u8,
+    /// In the protected interaction set (section 8.4).
+    protected: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -364,16 +440,31 @@ pub struct ClientSlot {
     next_seq: u64,
     sent: VecDeque<SentPacket>,
     inbound: Vec<Inbound>,
-    wanted: Vec<(f32, u32)>,
+    wanted: Vec<Want>,
     wanted_set: HashSet<EntityRef>,
-    to_spawn: VecDeque<u32>,
+    pinned: HashSet<u32>,
+    to_spawn: VecDeque<Want>,
     entries: Vec<PreparedEntry>,
     entry_ghosts: Vec<(GhostIndex, SubscriptionRevision)>,
     scratch: Vec<u8>,
+    /// `order[..split]` holds the protected ghosts.
+    split: usize,
     rotate: usize,
+    rotate_protected: usize,
     stats: ClientStats,
     /// This tick's output, taken by the pipeline after phase 6.
     pub out: Outbound,
+}
+
+/// What one pass of [`ClientSlot::fill`] did.
+#[derive(Debug, Default, Clone, Copy)]
+struct Fill {
+    /// Offset in the range of the last entry added.
+    last: Option<usize>,
+    /// Positions fully visited.
+    visited: usize,
+    /// Whether it stopped on the budget or the entry limit.
+    full: bool,
 }
 
 /// A client's binding, for tests and diagnostics.
@@ -387,6 +478,10 @@ pub struct BindingSummary {
     pub subscription: SubscriptionRevision,
     /// Whether the client reported the spawn ready.
     pub live: bool,
+    /// Whether it is in the client's protected interaction set.
+    pub protected: bool,
+    /// Ticks between its state updates.
+    pub period: u8,
 }
 
 impl ClientSlot {
@@ -416,11 +511,14 @@ impl ClientSlot {
             inbound: Vec::new(),
             wanted: Vec::new(),
             wanted_set: HashSet::new(),
+            pinned: HashSet::new(),
             to_spawn: VecDeque::new(),
             entries: Vec::new(),
             entry_ghosts: Vec::new(),
             scratch: Vec::new(),
+            split: 0,
             rotate: 0,
+            rotate_protected: 0,
             stats: ClientStats::default(),
             out: Outbound::default(),
         }
@@ -452,6 +550,8 @@ impl ClientSlot {
                     entity: ghost.entity,
                     subscription: ghost.subscription,
                     live: ghost.phase == Phase::Live,
+                    protected: ghost.protected,
+                    period: ghost.period,
                 })
             })
             .collect()
@@ -471,6 +571,7 @@ impl ClientSlot {
             + vec_bytes(&self.inbound)
             + vec_bytes(&self.wanted)
             + set_bytes(&self.wanted_set)
+            + set_bytes(&self.pinned)
             + deque_bytes(&self.to_spawn)
             + vec_bytes(&self.entries)
             + vec_bytes(&self.entry_ghosts)
@@ -570,7 +671,13 @@ impl ClientSlot {
         let Some(bound) = self.bound[usize::from(ghost.0)].take() else {
             return;
         };
-        let position = usize::from(bound.order_pos);
+        let mut position = usize::from(bound.order_pos);
+        if bound.protected {
+            // Move it to the end of the protected part first.
+            self.split -= 1;
+            self.swap_order(position, self.split);
+            position = self.split;
+        }
         self.order.swap_remove(position);
         if let Some(&moved) = self.order.get(position)
             && let Some(moved) = &mut self.bound[usize::from(moved)]
@@ -591,7 +698,8 @@ impl ClientSlot {
         );
     }
 
-    fn spawn(&mut self, view: &TickView, slot: u32, config: &ReplicationConfig) -> bool {
+    fn spawn(&mut self, view: &TickView, want: Want, config: &ReplicationConfig) -> bool {
+        let slot = want.slot();
         let Some(entity) = view.entity(slot) else {
             return true;
         };
@@ -616,9 +724,11 @@ impl ClientSlot {
             // The spawn carries the state as of this view.
             acked: view.tick(),
             order_pos: self.order.len() as u16,
-            period: self.period_of(view, slot, config),
+            period: Self::period(want, config),
+            protected: false,
         });
         self.order.push(ghost.0);
+        self.set_protected(usize::from(ghost.0), want.protected());
         self.stats.spawns += 1;
         self.emit(
             ServerLifecycle::Spawn(SpawnRecord {
@@ -672,29 +782,10 @@ impl ClientSlot {
             .is_multiple_of(config.refresh_interval)
             || self.ghosts.bound_count() == 0;
         if refresh && let Some(own_slot) = self.own_slot(view) {
-            let center = view.motion(own_slot).position;
-            let radius_squared = config.radius * config.radius;
-            self.wanted.clear();
-            let wanted = &mut self.wanted;
-            view.for_each_near(center, config.radius, |slot| {
-                let position = view.motion(slot).position;
-                let dx = position[0] - center[0];
-                let dy = position[1] - center[1];
-                let distance_squared = dx * dx + dy * dy;
-                if distance_squared <= radius_squared {
-                    wanted.push((distance_squared, slot));
-                }
-            });
-            self.wanted
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            self.wanted.truncate(config.max_relevant);
-            if !self.wanted.iter().any(|&(_, slot)| slot == own_slot) {
-                self.wanted.push((0.0, own_slot));
-            }
-
+            self.select(view, own_slot, config);
             self.wanted_set.clear();
-            for &(_, slot) in &self.wanted {
-                if let Some(entity) = view.entity(slot) {
+            for want in &self.wanted {
+                if let Some(entity) = view.entity(want.slot()) {
                     self.wanted_set.insert(entity);
                 }
             }
@@ -707,22 +798,22 @@ impl ClientSlot {
                 self.despawn(GhostIndex(ghost), DespawnReason::StreamOut, config);
             }
             self.to_spawn.clear();
-            for &(distance_squared, slot) in &self.wanted {
-                let Some(entity) = view.entity(slot) else {
+            for index in 0..self.wanted.len() {
+                let want = self.wanted[index];
+                let Some(entity) = view.entity(want.slot()) else {
                     continue;
                 };
                 match self.ghosts.index_of(entity) {
-                    // Rates follow distance as of each refresh.
+                    // Rates and protection follow each refresh.
                     Some(ghost) => {
-                        if let Some(bound) = &mut self.bound[usize::from(ghost.0)] {
-                            bound.period = if slot == own_slot {
-                                1
-                            } else {
-                                config.period_at(distance_squared)
-                            };
+                        let ghost = usize::from(ghost.0);
+                        if let Some(bound) = &mut self.bound[ghost] {
+                            bound.period = Self::period(want, config);
                         }
+                        self.set_protected(ghost, want.protected());
                     }
-                    None => self.to_spawn.push_back(slot),
+                    // Wanted order: protected first, nearest first.
+                    None => self.to_spawn.push_back(want),
                 }
             }
         }
@@ -730,31 +821,121 @@ impl ClientSlot {
 
         let mut spawned = 0;
         while spawned < config.max_spawns_per_tick {
-            let Some(slot) = self.to_spawn.pop_front() else {
+            let Some(want) = self.to_spawn.pop_front() else {
                 break;
             };
-            if !self.spawn(view, slot, config) {
-                self.to_spawn.push_front(slot);
+            if !self.spawn(view, want, config) {
+                self.to_spawn.push_front(want);
                 break;
             }
             spawned += 1;
         }
     }
 
-    /// Ticks between state updates for `slot`, from its distance to this
-    /// client's own entity; every tick for the own entity or without one.
-    fn period_of(&self, view: &TickView, slot: u32, config: &ReplicationConfig) -> u8 {
-        let Some(own_slot) = self.own_slot(view) else {
-            return 1;
-        };
-        if own_slot == slot {
-            return 1;
+    /// Ticks between state updates for a wanted entity: every tick when
+    /// protected, otherwise from its distance at closest approach.
+    fn period(want: Want, config: &ReplicationConfig) -> u8 {
+        if want.protected() {
+            1
+        } else {
+            config.period_at(want.distance_squared())
         }
-        let center = view.motion(own_slot).position;
-        let position = view.motion(slot).position;
-        let dx = position[0] - center[0];
-        let dy = position[1] - center[1];
-        config.period_at(dx * dx + dy * dy)
+    }
+
+    /// Swaps two positions of `order`, keeping `order_pos` in step.
+    fn swap_order(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        self.order.swap(a, b);
+        for position in [a, b] {
+            let ghost = usize::from(self.order[position]);
+            if let Some(bound) = &mut self.bound[ghost] {
+                bound.order_pos = position as u16;
+            }
+        }
+    }
+
+    /// Marks a bound ghost protected or not, keeping protected ghosts in
+    /// `order[..split]` so encoding scans each part once.
+    fn set_protected(&mut self, ghost: usize, protected: bool) {
+        let Some(bound) = &mut self.bound[ghost] else {
+            return;
+        };
+        if bound.protected == protected {
+            return;
+        }
+        bound.protected = protected;
+        let position = usize::from(bound.order_pos);
+        if protected {
+            self.swap_order(position, self.split);
+            self.split += 1;
+        } else {
+            self.split -= 1;
+            self.swap_order(position, self.split);
+        }
+    }
+
+    /// Fills `wanted` with the entities this client should hold: the
+    /// protected interaction set first (pinned, near, or approaching; at
+    /// most `max_protected`), then the nearest others up to `max_relevant`
+    /// in all (section 8.4).
+    fn select(&mut self, view: &TickView, own_slot: u32, config: &ReplicationConfig) {
+        let own = view.motion(own_slot);
+        let center = own.position;
+        let own_velocity = own.velocity;
+        let radius_squared = config.radius * config.radius;
+        let protect_squared = config.protect_radius * config.protect_radius;
+        let want = |slot: u32, pinned: bool, offset: [f32; 2]| {
+            let motion = view.motion(slot);
+            let relative = [
+                motion.velocity[0] - own_velocity[0],
+                motion.velocity[1] - own_velocity[1],
+            ];
+            let distance_squared = closest_approach_squared(offset, relative, config.lookahead);
+            Want::new(
+                distance_squared,
+                slot,
+                pinned || slot == own_slot || distance_squared <= protect_squared,
+            )
+        };
+
+        self.pinned.clear();
+        for &(entity, slot) in view.pins(self.conn) {
+            if view.entity(slot) == Some(entity) {
+                self.pinned.insert(slot);
+            }
+        }
+        self.wanted.clear();
+        let (wanted, pinned) = (&mut self.wanted, &mut self.pinned);
+        view.for_each_near(center, config.radius, |slot| {
+            let is_pinned = !pinned.is_empty() && pinned.remove(&slot);
+            let position = view.motion(slot).position;
+            let offset = [position[0] - center[0], position[1] - center[1]];
+            if is_pinned || offset[0] * offset[0] + offset[1] * offset[1] <= radius_squared {
+                wanted.push(want(slot, is_pinned, offset));
+            }
+        });
+        // Pinned entities beyond the searched cells.
+        let offset_of = |slot: u32| {
+            let position = view.motion(slot).position;
+            [position[0] - center[0], position[1] - center[1]]
+        };
+        wanted.extend(pinned.iter().map(|&slot| want(slot, true, offset_of(slot))));
+
+        wanted.sort_unstable();
+        let protected = wanted
+            .iter()
+            .take_while(|want| want.protected())
+            .count()
+            .min(config.max_protected);
+        for want in &mut wanted[protected..] {
+            *want = want.unprotected();
+        }
+        wanted.truncate(config.max_relevant.max(protected));
+        if !wanted.iter().any(|want| want.slot() == own_slot) {
+            wanted.push(want(own_slot, true, [0.0; 2]));
+        }
     }
 
     fn own_slot(&self, view: &TickView) -> Option<u32> {
@@ -769,53 +950,54 @@ impl ClientSlot {
         let wire = &config.wire;
         // Sequence number and a two-byte entry count.
         let header_bits = 16 + 16;
-        let entry_bits = wire.ghost_bits() + 3;
         let mut budget = config.packet_budget_bits.saturating_sub(header_bits) as u32;
 
         self.entries.clear();
         self.entry_ghosts.clear();
-        let count = self.order.len();
-        let mut last_included = None;
-        for step in 0..count {
-            let position = (self.rotate + step) % count;
-            let index = usize::from(self.order[position]);
-            let Some(bound) = self.bound[index] else {
-                continue;
-            };
-            if bound.phase != Phase::Live || bound.entity == self.own {
-                continue;
-            }
-            // Reduced-rate entities take turns, staggered by ghost index.
-            if bound.period > 1
-                && !(view.tick() + index as u64).is_multiple_of(u64::from(bound.period))
-            {
-                continue;
-            }
-            let changed = view.changed(bound.slot);
-            let send = |group: usize| changed[group] > bound.acked;
-            if !(send(GROUP_POSITION) || send(GROUP_ROTATION) || send(GROUP_VELOCITY)) {
-                continue;
-            }
-            let codes = cache.codes(bound.slot);
-            let entry = PreparedEntry {
-                ghost: GhostIndex(index as u16),
-                position: send(GROUP_POSITION).then_some(codes[GROUP_POSITION]),
-                rotation: send(GROUP_ROTATION).then_some(codes[GROUP_ROTATION]),
-                velocity: send(GROUP_VELOCITY).then_some(codes[GROUP_VELOCITY]),
-            };
-            let bits = entry.bits(wire);
-            debug_assert!(bits >= entry_bits);
-            if bits > budget || self.entries.len() == usize::from(wire.max_state_entries) {
-                break;
-            }
-            budget -= bits;
-            self.entries.push(entry);
-            self.entry_ghosts
-                .push((GhostIndex(index as u16), bound.subscription));
-            last_included = Some(position);
+        let protected = 0..self.split;
+        let others = self.split..self.order.len();
+        // Protected entities first, but never all of the packet while others
+        // wait; whatever is left after the others goes to protected again.
+        let reserve = config.unprotected_reserve_bits() as u32;
+        let first = self.fill(
+            view,
+            cache,
+            wire,
+            protected.clone(),
+            self.rotate_protected,
+            protected.len(),
+            &mut budget,
+            reserve,
+        );
+        let rest = self.fill(
+            view,
+            cache,
+            wire,
+            others.clone(),
+            self.rotate,
+            others.len(),
+            &mut budget,
+            0,
+        );
+        let again = if rest.full || first.visited == protected.len() {
+            Fill::default()
+        } else {
+            self.fill(
+                view,
+                cache,
+                wire,
+                protected.clone(),
+                self.rotate_protected + first.visited,
+                protected.len() - first.visited,
+                &mut budget,
+                0,
+            )
+        };
+        if let Some(offset) = again.last.or(first.last) {
+            self.rotate_protected = offset + 1;
         }
-        if let Some(position) = last_included {
-            self.rotate = (position + 1) % count;
+        if let Some(offset) = rest.last {
+            self.rotate = offset + 1;
         }
         if self.entries.is_empty() {
             return;
@@ -853,6 +1035,67 @@ impl ClientSlot {
         self.stats.entries += self.entries.len() as u64;
         self.stats.bytes += bytes.len() as u64;
         self.out.state = bytes;
+    }
+
+    /// Adds state entries for due bindings in `range` of `order`, visiting
+    /// up to `steps` of its positions from offset `start`, wrapping. Stops
+    /// before an entry would leave less than `floor` bits of `budget`, or
+    /// when the packet holds the most entries allowed.
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &mut self,
+        view: &TickView,
+        cache: &EncodeCache,
+        wire: &WireConfig,
+        range: std::ops::Range<usize>,
+        start: usize,
+        steps: usize,
+        budget: &mut u32,
+        floor: u32,
+    ) -> Fill {
+        let mut fill = Fill::default();
+        let len = range.len();
+        for step in 0..steps {
+            let offset = (start + step) % len;
+            let index = usize::from(self.order[range.start + offset]);
+            fill.visited = step;
+            let Some(bound) = self.bound[index] else {
+                continue;
+            };
+            if bound.phase != Phase::Live || bound.entity == self.own {
+                continue;
+            }
+            // Reduced-rate entities take turns, staggered by ghost index.
+            if bound.period > 1
+                && !(view.tick() + index as u64).is_multiple_of(u64::from(bound.period))
+            {
+                continue;
+            }
+            let changed = view.changed(bound.slot);
+            let send = |group: usize| changed[group] > bound.acked;
+            if !(send(GROUP_POSITION) || send(GROUP_ROTATION) || send(GROUP_VELOCITY)) {
+                continue;
+            }
+            let codes = cache.codes(bound.slot);
+            let entry = PreparedEntry {
+                ghost: GhostIndex(index as u16),
+                position: send(GROUP_POSITION).then_some(codes[GROUP_POSITION]),
+                rotation: send(GROUP_ROTATION).then_some(codes[GROUP_ROTATION]),
+                velocity: send(GROUP_VELOCITY).then_some(codes[GROUP_VELOCITY]),
+            };
+            let bits = entry.bits(wire);
+            if bits + floor > *budget || self.entries.len() == usize::from(wire.max_state_entries) {
+                fill.full = true;
+                return fill;
+            }
+            *budget -= bits;
+            self.entries.push(entry);
+            self.entry_ghosts
+                .push((GhostIndex(index as u16), bound.subscription));
+            fill.last = Some(offset);
+        }
+        fill.visited = steps;
+        fill
     }
 
     /// Entities bound to this client's ghost indices: its relevant set.
@@ -932,6 +1175,165 @@ mod tests {
         };
         // A zero period means every tick, never "never".
         assert_eq!(flat.period_at(100.0), 1);
+    }
+
+    #[test]
+    fn closest_approach_predicts_from_relative_motion() {
+        let close = |offset, velocity| closest_approach_squared(offset, velocity, 2.0).sqrt();
+        // Head-on at 70 m/s from 150 m: 10 m apart after the 2 s horizon.
+        assert!((close([150.0, 0.0], [-70.0, 0.0]) - 10.0).abs() < 1e-3);
+        // Passing 30 m to the side.
+        assert!((close([100.0, 30.0], [-60.0, 0.0]) - 30.0).abs() < 1e-3);
+        // Receding or still: the current distance.
+        assert_eq!(close([100.0, 0.0], [20.0, 0.0]), 100.0);
+        assert_eq!(close([30.0, 40.0], [0.0, 0.0]), 50.0);
+        // No horizon: the current distance.
+        assert_eq!(
+            closest_approach_squared([100.0, 0.0], [-70.0, 0.0], 0.0),
+            10_000.0
+        );
+    }
+
+    /// A world with this client's own entity at the origin.
+    struct Scene {
+        world: World,
+        pool: ViewPool,
+        client: ClientSlot,
+        config: ReplicationConfig,
+    }
+
+    impl Scene {
+        fn new() -> Self {
+            let config = ReplicationConfig::provisional(WireConfig::provisional(
+                WorldSessionEpoch(1),
+                1_024,
+            ));
+            let mut world = World::new(WorldConfig::provisional(WorldSessionEpoch(1)));
+            world.begin_tick();
+            let conn = ConnectionId(0);
+            let own = world
+                .spawn(EntityKind::Ped, 1, at(0.0, 0.0), Some(conn))
+                .unwrap();
+            let own_slot = world.slot_of(own).unwrap();
+            let client = ClientSlot::new(conn, own, own_slot, &config);
+            Self {
+                world,
+                pool: ViewPool::new(3),
+                client,
+                config,
+            }
+        }
+
+        fn spawn(&mut self, motion: MotionState) -> EntityRef {
+            self.world
+                .spawn(EntityKind::Vehicle, 1, motion, None)
+                .unwrap()
+        }
+
+        /// Runs relevance for `ticks` ticks.
+        fn run(&mut self, ticks: usize) {
+            for _ in 0..ticks {
+                let view = self.pool.seal(&mut self.world);
+                self.client.relevance(&view, &self.config);
+                self.client.assert_partitioned();
+                self.client.out.clear();
+                drop(view);
+                self.world.begin_tick();
+            }
+        }
+
+        fn binding(&self, entity: EntityRef) -> Option<BindingSummary> {
+            self.client
+                .bindings()
+                .into_iter()
+                .find(|binding| binding.entity == entity)
+        }
+    }
+
+    impl ClientSlot {
+        fn assert_partitioned(&self) {
+            for (position, &ghost) in self.order.iter().enumerate() {
+                let bound = self.bound[usize::from(ghost)].expect("ordered ghosts are bound");
+                assert_eq!(usize::from(bound.order_pos), position);
+                assert_eq!(bound.protected, position < self.split);
+            }
+        }
+    }
+
+    #[test]
+    fn a_close_crowd_is_held_past_the_relevance_budget() {
+        let mut scene = Scene::new();
+        // 300 within the protected radius, 100 more just beyond it.
+        for i in 0..400 {
+            let angle = i as f32 * 0.1;
+            let distance = if i < 300 {
+                10.0 + i as f32 / 10.0
+            } else {
+                60.0
+            };
+            scene.spawn(at(angle.cos() * distance, angle.sin() * distance));
+        }
+        scene.run(40);
+        // Every protected entity, and the client's own; none of the rest,
+        // since the protected set already exceeds the 256 budget.
+        assert_eq!(scene.client.relevant_count(), 301);
+        let bindings = scene.client.bindings();
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| binding.protected && binding.period == 1)
+        );
+    }
+
+    #[test]
+    fn an_approaching_vehicle_is_protected_before_it_arrives() {
+        let mut scene = Scene::new();
+        // 300 parked vehicles nearer than it fill the budget by distance.
+        for i in 0..300 {
+            let angle = i as f32 * 0.1;
+            let distance = 60.0 + i as f32 * 0.25;
+            scene.spawn(at(angle.cos() * distance, angle.sin() * distance));
+        }
+        let parked = scene.spawn(at(0.0, 150.0));
+        let approaching = scene.spawn(MotionState {
+            velocity: [-70.0, 0.0, 0.0],
+            ..at(150.0, 0.0)
+        });
+        scene.run(40);
+        assert_eq!(scene.binding(parked), None);
+        let binding = scene
+            .binding(approaching)
+            .expect("the approaching car is held");
+        assert!(binding.protected);
+        assert_eq!(binding.period, 1);
+        // Protected entities count toward the budget until they exceed it.
+        assert_eq!(scene.client.relevant_count(), 256);
+    }
+
+    #[test]
+    fn pinned_entities_are_held_at_any_distance() {
+        let mut scene = Scene::new();
+        let far = scene.spawn(at(3_000.0, -2_000.0));
+        let near = scene.spawn(at(200.0, 0.0));
+        scene.world.pin(ConnectionId(0), far).unwrap();
+        scene.world.pin(ConnectionId(0), near).unwrap();
+        scene.run(12);
+        for entity in [far, near] {
+            let binding = scene.binding(entity).expect("pinned entities are held");
+            assert!(binding.protected);
+            assert_eq!(binding.period, 1);
+        }
+        // Another client's pins do not apply.
+        let other = scene.spawn(at(-3_000.0, 0.0));
+        scene.world.pin(ConnectionId(1), other).unwrap();
+        scene.world.unpin(ConnectionId(0), far);
+        scene.world.unpin(ConnectionId(0), near);
+        scene.run(12);
+        assert_eq!(scene.binding(far), None);
+        assert_eq!(scene.binding(other), None);
+        let near = scene.binding(near).expect("still within the radius");
+        assert!(!near.protected);
+        assert_eq!(near.period, 4);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use core::fmt;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use dotsix_protocol::ids::{
     AuthorityEpoch, AuthorityFence, AuthorityRejection, ConnectionId, EntityAllocator, EntityRef,
@@ -32,6 +33,23 @@ pub const REST: MotionState = MotionState {
     rotation: [0.0, 0.0, 0.0, 1.0],
     velocity: [0.0; 3],
 };
+
+/// Most entities one client can have pinned at once (section 8.4): enough
+/// for a full bus, a convoy, or a squad and its targets.
+pub const MAX_PINS: usize = 128;
+
+/// Entities each client interacts with, as gameplay declared them, with
+/// their slots; an entity keeps its slot for life.
+pub type Pins = HashMap<ConnectionId, Vec<(EntityRef, u32)>>;
+
+/// Why a pin was not added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinError {
+    /// The entity does not exist.
+    UnknownEntity,
+    /// The client already has [`MAX_PINS`] pins.
+    Full,
+}
 
 /// A cell of the horizontal spatial grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -224,6 +242,8 @@ pub struct World {
     dirty_cells: Vec<CellKey>,
     log: VecDeque<DirtySet>,
     live: usize,
+    /// Shared with sealed views; changes copy it only while a view holds it.
+    pins: Arc<Pins>,
 }
 
 impl World {
@@ -244,6 +264,7 @@ impl World {
             dirty_cells: Vec::new(),
             log: VecDeque::with_capacity(config.dirty_log_ticks + 1),
             live: 0,
+            pins: Arc::default(),
         }
     }
 
@@ -350,6 +371,16 @@ impl World {
         self.remove_from_cell(cell, slot);
         self.columns.entity[index] = None;
         self.columns.producer[index] = None;
+        if self
+            .pins
+            .values()
+            .any(|pins| pins.iter().any(|&(pinned, _)| pinned == entity))
+        {
+            for pins in Arc::make_mut(&mut self.pins).values_mut() {
+                pins.retain(|&(pinned, _)| pinned != entity);
+            }
+            Arc::make_mut(&mut self.pins).retain(|_, pins| !pins.is_empty());
+        }
         self.dirty_slots.push(slot);
         self.free.push(slot);
         self.live -= 1;
@@ -435,6 +466,49 @@ impl World {
         Ok(())
     }
 
+    /// Declares that `conn` interacts with `entity` (an occupant, attacker,
+    /// or mission target, for example), so it stays fully replicated to that
+    /// client at any distance (section 8.4). Pinning twice is harmless; pins
+    /// end with [`World::unpin`] or when the entity is destroyed.
+    pub fn pin(&mut self, conn: ConnectionId, entity: EntityRef) -> Result<(), PinError> {
+        let slot = self.slot_of(entity).ok_or(PinError::UnknownEntity)?;
+        let current = self.pins.get(&conn).map_or(&[][..], Vec::as_slice);
+        if current.iter().any(|&(pinned, _)| pinned == entity) {
+            return Ok(());
+        }
+        if current.len() >= MAX_PINS {
+            return Err(PinError::Full);
+        }
+        Arc::make_mut(&mut self.pins)
+            .entry(conn)
+            .or_default()
+            .push((entity, slot));
+        Ok(())
+    }
+
+    /// Ends a pin. Returns false if there was none.
+    pub fn unpin(&mut self, conn: ConnectionId, entity: EntityRef) -> bool {
+        let pinned = self
+            .pins
+            .get(&conn)
+            .is_some_and(|pins| pins.iter().any(|&(pinned, _)| pinned == entity));
+        if pinned {
+            let pins = Arc::make_mut(&mut self.pins);
+            if let Some(list) = pins.get_mut(&conn) {
+                list.retain(|&(other, _)| other != entity);
+                if list.is_empty() {
+                    pins.remove(&conn);
+                }
+            }
+        }
+        pinned
+    }
+
+    /// Every client's pins.
+    pub fn pins(&self) -> &Arc<Pins> {
+        &self.pins
+    }
+
     /// Ends the current tick's change recording and moves its dirty sets into
     /// the log. Called by Seal.
     pub fn close_tick(&mut self) {
@@ -478,6 +552,8 @@ impl World {
             + vec_bytes(&self.dirty_slots)
             + vec_bytes(&self.dirty_cells)
             + deque_bytes(&self.log)
+            + map_bytes(&self.pins)
+            + self.pins.values().map(vec_bytes).sum::<usize>()
             + self
                 .log
                 .iter()
@@ -626,5 +702,43 @@ mod tests {
         assert_eq!(world.changes_since(12).unwrap().count(), 8);
         assert!(world.changes_since(11).is_none());
         assert_eq!(world.changes_since(20).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pins_are_bounded_and_end_with_their_entity() {
+        let mut world = World::new(WorldConfig::provisional(WorldSessionEpoch(1)));
+        world.begin_tick();
+        let conn = ConnectionId(7);
+        let entities: Vec<EntityRef> = (0..=MAX_PINS)
+            .map(|i| {
+                let motion = MotionState {
+                    position: [i as f32, 0.0, 0.0],
+                    ..REST
+                };
+                world.spawn(EntityKind::Ped, 1, motion, None).unwrap()
+            })
+            .collect();
+        for &entity in &entities[..MAX_PINS] {
+            world.pin(conn, entity).unwrap();
+        }
+        // Pinning again is harmless; one more is refused.
+        world.pin(conn, entities[0]).unwrap();
+        assert_eq!(world.pin(conn, entities[MAX_PINS]), Err(PinError::Full));
+        assert_eq!(world.pins()[&conn].len(), MAX_PINS);
+
+        // A view keeps the pins it was sealed with.
+        let held = Arc::clone(world.pins());
+        assert!(world.destroy(entities[1]));
+        assert!(world.unpin(conn, entities[2]));
+        assert!(!world.unpin(conn, entities[2]));
+        assert_eq!(world.pins()[&conn].len(), MAX_PINS - 2);
+        assert_eq!(held[&conn].len(), MAX_PINS);
+        world.pin(conn, entities[MAX_PINS]).unwrap();
+        assert_eq!(world.pin(conn, entities[1]), Err(PinError::UnknownEntity));
+
+        for &entity in &entities {
+            world.unpin(conn, entity);
+        }
+        assert!(world.pins().is_empty());
     }
 }

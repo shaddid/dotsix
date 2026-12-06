@@ -397,7 +397,17 @@ Rules:
 - Large planned events (concerts, races, rallies) stay in the shared world. What a viewer interacts with is L0/L1; the rest of the audience is L2/L3.
 - If F1 shows the engine cannot support L2 proxies, entities beyond the client's budget are summarized (L3) or not shown. That is a measured product limit, not a hidden failure, and it still does not close areas to players.
 
-**Status (2026-12-06).** L1 by distance is implemented (`ReplicationConfig::rate_tiers`). Entities within 75 m are sent every tick, those within 150 m every 2nd tick, and those beyond every 4th, staggered by ghost index so each tick carries a similar share. The client's own entity is always sent every tick. The protocol does not change: unsent changes stay unacknowledged and go out on the entity's next turn. The tiers are starting points, to be tuned against real clients' interpolation. Results are in section 19.2. The protected interaction set, L2 proxies, and L3 aggregates are not implemented yet.
+**Status (2026-12-06).** L1 by distance is implemented (`ReplicationConfig::rate_tiers`). Entities within 75 m are sent every tick, those within 150 m every 2nd tick, and those beyond every 4th, staggered by ghost index so each tick carries a similar share. The client's own entity is always sent every tick. The protocol does not change: unsent changes stay unacknowledged and go out on the entity's next turn. The tiers are starting points, to be tuned against real clients' interpolation. Results are in section 19.2.
+
+**Status: the protected interaction set (2026-12-06).** Implemented in `ClientSlot` relevance and encode. An entity is protected for a client when any of these hold:
+
+- it is the client's own entity;
+- it is within 50 m (`protect_radius`), now or at its predicted closest approach over the next 2 s (`lookahead`), from both entities' current velocities. A car closing at 70 m/s from 150 m is protected before it covers the distance;
+- gameplay pinned it to the client (`Command::Pin`, `World::pin`): an occupant, attacker, target, or anything else the client interacts with, at any distance. Pins end with `Command::Unpin` or when the entity is destroyed. A client can hold 128 pins (`MAX_PINS`).
+
+Protected entities are always relevant, sent every tick, spawned first, and encoded first. They count toward the 256-entity budget, and the nearest others fill what is left. When more than 256 are protected, the client holds all of them up to 512 (`max_protected`, half the ghost capacity), and nothing else. Within a packet, protected entries may use at most three quarters of the budget while unprotected entities are waiting, so a dense crowd cannot freeze everything else. Whatever the others leave over goes back to protected entities. Unprotected entities' L1 rates also use the predicted closest approach, so anything closing in speeds up before it arrives. The bounds are deliberately generous: protection should never be what limits play. Its cost is about 0.5 µs per player per tick (section 19.2).
+
+L2 proxies and L3 aggregates are not implemented yet.
 
 ## 9. Replication protocol and transport
 
@@ -991,6 +1001,17 @@ So regional multi-process simulation (section 17.3, F8) is not needed below abou
 | Hot spot, 2,048 | → 40 kbps | 8.4 µs | all pass |
 
 At 16,384 on the design map, every client is at its 256-entity budget. The edge of each nearest-256 set keeps changing, so a few hundred of 4.1 million bindings are still in flight when the run ends (364 spawns and 350 releases pending, 75 motion mismatches, nothing missing). Past that point, entities beyond the budget need L2 proxies (section 8.4), not faster encoding. On one map, a single process now carries 8,192 players within every budget.
+
+**With the protected interaction set (2026-12-06, section 8.4).** Same runs. The cost is about 0.5 µs per player per tick (dispersed 2,048: 7.1 → 7.6 µs). Part of that is intended: entities closing in are now sent at full rate.
+
+| Run | Downstream per player | CPU per player per tick | Result |
+|---|---:|---:|---|
+| Design map, 4,096 | 44 kbps | 8.8 → 10.1 µs | all pass |
+| Design map, 8,192 | 71 kbps | 13.0 → 14.1 µs | all pass |
+| Hot spot, 2,048 | 42 kbps | 8.4 → 9.6 µs | all pass |
+| Hot spot, 2,048, real sockets | 44 kbps | 34.9 → 38.5 µs | all pass |
+
+Design map 16,384 is unchanged: still not consistent, for the reason above.
 
 Gaps, in order of closure:
 

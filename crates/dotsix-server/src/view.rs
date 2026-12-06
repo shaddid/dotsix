@@ -11,7 +11,7 @@ use std::sync::Arc;
 use dotsix_protocol::ids::{AuthorityEpoch, ConnectionId, EntityRef};
 use dotsix_protocol::msg::{EntityKind, MotionState};
 
-use crate::world::{CellKey, Columns, GROUPS, Tick, World, grid_bytes};
+use crate::world::{CellKey, Columns, GROUPS, Pins, Tick, World, grid_bytes};
 
 /// The world as sealed at the end of one tick's Apply phase.
 #[derive(Debug, Clone, Default)]
@@ -20,6 +20,7 @@ pub struct TickView {
     cell_size: f32,
     columns: Columns,
     grid: HashMap<CellKey, Vec<u32>>,
+    pins: Arc<Pins>,
 }
 
 impl TickView {
@@ -66,6 +67,12 @@ impl TickView {
     /// The authority epoch of a live slot.
     pub fn epoch(&self, slot: u32) -> AuthorityEpoch {
         self.columns.epoch[slot as usize]
+    }
+
+    /// Entities `conn` is pinned to, with their slots as of the pin; check
+    /// [`TickView::entity`] before use (section 8.4).
+    pub fn pins(&self, conn: ConnectionId) -> &[(EntityRef, u32)] {
+        self.pins.get(&conn).map_or(&[], Vec::as_slice)
     }
 
     /// Calls `visit` for every slot in the grid cells overlapping the square
@@ -122,6 +129,7 @@ impl TickView {
             self.columns.copy_all(world.columns());
             self.grid.clone_from(world.grid());
         }
+        self.pins = Arc::clone(world.pins());
         self.tick = world.tick();
         !incremental
     }
