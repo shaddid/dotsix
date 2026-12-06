@@ -108,7 +108,7 @@ These are design inputs. GTA VI-specific parameters still come from measurement.
 | Bandwidth | Efficiency is a release criterion: send-on-divergence, compact IDs, distance-scaled precision, and measured per-component byte accounting (section 9.5). |
 | Content delivery | HTTPS/content service with hash-addressed caching; bulk assets do not share the gameplay reliability queue. |
 | Persistence | Transactional durable state with idempotent commands and recoverable publication of results; batched write-behind for non-critical state. Embedded database by default, external database for large servers. |
-| Scale | Design for 2,048 players per process from day one; certify capacity in published steps (section 10.3). Concentration is handled by crowd level-of-detail and density admission, not by assuming players spread out. |
+| Scale | Design for 2,048 players per process from day one; certify capacity in published steps (section 10.3). Concentration is handled by crowd level-of-detail (section 8.4), not by closing areas to players or by assuming players spread out. |
 | Hosting platform | Single server binary for Linux and Windows, a server browser with verified counts, an optional DDoS relay, and a stable, versioned SDK (section 18). |
 | Compatibility | Explicit game-build, protocol, schema, and resource-version negotiation. Fail closed for unsupported combinations. |
 
@@ -354,7 +354,7 @@ Begin with exit radius = 1.15 x enter radius and measure boundary churn. Interio
 
 Per-tick relevance cost is then roughly cell crossings + Σ(changed entities × subscribers to their cells). Dense hot cells are where that sum grows, and crowd level-of-detail (section 8.4) bounds it.
 
-### 8.2 Rate and admission policy
+### 8.2 Rate policy
 
 | Tier | Candidate relevance | Candidate transform rate |
 |---|---|---:|
@@ -365,7 +365,7 @@ Per-tick relevance cost is then roughly cell crossings + Σ(changed entities × 
 
 These are scheduling inputs. Replication rate, interpolation delay, interaction accuracy, and bandwidth must be tuned together. A 100 ms interpolation buffer cannot hide one-second intervals for unpredictable nearby motion; distant summaries cannot remain collision-critical representations.
 
-Treat 256 relevant entities as an initial budget experiment, not a rule that silently drops nearby players. Reserve capacity for occupants, attackers, approaching colliders, and dependencies. Reduce optional population/proxies first; if required interactions exceed capacity, use admission control or an explicit instance boundary. Report that a workload exceeds the supported density.
+Treat 256 relevant entities as an initial budget experiment, not a rule that silently drops nearby players. Reserve capacity for occupants, attackers, approaching colliders, and dependencies. Reduce optional population/proxies first; if required interactions exceed capacity, show everything outside the protected set at L2/L3 (section 8.4) and report that the workload exceeds the supported density. Areas are never closed to players.
 
 Script pins are permission-checked, instance-aware, bounded, and accounted against budgets. A global scoreboard uses a separate data subscription instead of making every player entity always relevant.
 
@@ -375,7 +375,7 @@ Coordinate network spawn, model/collision loading, and main-thread creation work
 
 Dormant entities send no regular unchanged components to clients with acknowledged current state. Writes wake them. Re-entry, lost baselines, and new subscribers still require snapshots. Batch spawn and wake work to avoid a single-frame surge.
 
-### 8.4 Crowd level-of-detail and density admission
+### 8.4 Crowd level-of-detail
 
 Thousands of players spread over the map are cheap. Thousands in one place are not: no client can render or simulate them all as full engine entities, and the server's per-cell fan-out grows with the square of local density. Concentration is the real scale problem, so it gets a first-class policy.
 
@@ -385,7 +385,7 @@ The server assigns each entity a representation level for each client:
 |---|---|---|---|
 | L0 Full | Engine entity, full component sync at its tier rate | Nearby, interacting, within the client's entity budget | Yes |
 | L1 Reduced | Engine entity, reduced animation/task vocabulary, lower rate | Mid-range when the budget is tight | Yes, at reduced fidelity |
-| L2 Proxy | Lightweight representation that is not a full engine entity: position, heading, model, coarse animation state at 1–5 Hz | Distant crowds, spectators at events | No |
+| L2 Proxy | Lightweight representation that is not a full engine entity: position, heading, model, coarse animation state at 1–5 Hz | Distant crowds, event audiences | No |
 | L3 Aggregate | Per-cell summary: count, bounds, density, dominant models | Very distant or over-budget groups | No |
 
 Rules:
@@ -393,9 +393,11 @@ Rules:
 - The protected interaction set (occupants, attackers, targets, likely colliders, dependencies) is always L0. Levels are assigned by priority within the client's advertised entity budget (section 5).
 - An entity must be promoted to L1/L0 before it can enter collision or interaction range. Promotion is prefetched from approach speed, so nothing becomes collidable without warning.
 - Aggregates are computed once per cell per tick and shared by all subscribers, so they cost almost nothing per client.
-- **Density admission.** A server declares density caps per area or instance, such as the maximum number of players whose protected sets can overlap within 100 m. When an area hits its cap, the server applies an explicit policy: queue, overflow instance, or spectator-only (L2) admission, with a visible reason. It never silently drops participants who are already interacting.
-- Large planned events (concerts, races, rallies) use an event instance: participants at L0/L1 and the audience at L2/L3.
-- If F1 shows the engine cannot support L2 proxies, the client budget and density caps shrink accordingly. That is a measured product limit, not a hidden failure.
+- **No place-based admission (project decision, 2026-12-06).** Players can go anywhere at any time: no queues, overflow instances, or spectator-only entry for an area. Density is absorbed by representation instead. Each client keeps its protected set at L0 and sees the rest of a crowd at L1–L3 within its budget, so the per-client cost stays bounded wherever people gather. Server-wide capacity (the server's player limit and section 17.2) is the only admission.
+- Large planned events (concerts, races, rallies) stay in the shared world. What a viewer interacts with is L0/L1; the rest of the audience is L2/L3.
+- If F1 shows the engine cannot support L2 proxies, entities beyond the client's budget are summarized (L3) or not shown. That is a measured product limit, not a hidden failure, and it still does not close areas to players.
+
+**Status (2026-12-06).** L1 by distance is implemented (`ReplicationConfig::rate_tiers`). Entities within 75 m are sent every tick, those within 150 m every 2nd tick, and those beyond every 4th, staggered by ghost index so each tick carries a similar share. The client's own entity is always sent every tick. The protocol does not change: unsent changes stay unacknowledged and go out on the entity's next turn. The tiers are starting points, to be tuned against real clients' interpolation. Results are in section 19.2. The protected interaction set, L2 proxies, and L3 aggregates are not implemented yet.
 
 ## 9. Replication protocol and transport
 
@@ -435,7 +437,7 @@ A fixed 32-bit acknowledgment mask is not mandatory. Select acknowledgment range
 
 Accumulate priority using relevance, interaction urgency, and time since last useful delivery. Reserve budget for lifecycle changes and critical interactions. Split large components or route them through the bounded reliable path so they cannot permanently fail to fit.
 
-Priority accumulation is a fairness aid, not proof that every entity can be served under overload. Track maximum state age, admission failures, and per-class deadline misses. Lost reliable records are retransmitted; stale movement is superseded; unavailable baselines trigger recovery.
+Priority accumulation is a fairness aid, not proof that every entity can be served under overload. Track maximum state age, budget overflows, and per-class deadline misses. Lost reliable records are retransmitted; stale movement is superseded; unavailable baselines trigger recovery.
 
 Cache encoded deltas only when entity/component revision, baseline, schema, visibility mask, quantization profile, and sync track match. Share serialization before per-connection encryption, never private values across recipients. Bound cache memory and compare its CPU benefit with hit rate.
 
@@ -497,7 +499,7 @@ No capacity, latency, fidelity, or patch-recovery figure has been achieved by th
 | Framework CPU, excluding scripts | ≤ 50 µs per player per tick across all phases: about 3 cores at 2,048 players and 30 Hz | CI regression budget, plus published per-profile figures |
 | Framework memory, excluding scripts and content | ≤ 1 MB per connected player (about 2 GB at 2,048) | Reported per structure (section 4.2) |
 | Registry size | 50,000 logical records; inactive records cost no per-tick CPU | Separate inactive records from active physics, scripts, and subscriptions |
-| Per-client relevance | Client-advertised L0/L1 budget (256 as a starting experiment), plus L2/L3 proxies and aggregates | Demonstrate safe admission at concentrated density |
+| Per-client relevance | Client-advertised L0/L1 budget (256 as a starting experiment), plus L2/L3 proxies and aggregates | Demonstrate bounded per-client cost at concentrated density without closing areas |
 | Downstream per player | Typical play ≤ 128 kbps; dense play ≤ 256 kbps sustained; bursts ≤ 1 Mbps | Measure full gameplay network cost over defined windows |
 | Upstream per player | Ordinary player ≤ 32–64 kbps | Controllers have separate quotas (section 7.2) |
 | Network conditions | Qualify 50/100/150/200 ms RTT plus loss/jitter | 400 ms is a stress case; do not promise normal interaction quality |
@@ -825,7 +827,7 @@ Apply degradation in this order, respecting gameplay requirements:
 1. Reduce optional distant updates, cosmetic work, and nonessential content concurrency.
 2. Reduce shared population creation and optional resource work; retain existing critical interactions.
 3. Apply per-resource and per-client backpressure; reject new optional requests with explicit reasons.
-4. Stop admitting players or starting new instances/resources that exceed capacity.
+4. Stop admitting new players to the server, never to a particular area, or starting new instances/resources that exceed capacity.
 5. Drain or disconnect a stalled connection if critical queues cannot make progress; recover durable commands from storage.
 
 Do not silently remove nearby colliders or participants to meet an entity cap. Reserve authority/lifecycle capacity but do not claim reliable delivery can be guaranteed through indefinite overload or disconnection.
@@ -898,7 +900,7 @@ Headless clients cannot prove real engine fidelity or frame performance. Real cl
 |---|---|---|
 | Adapter lifecycle | Two clients, repeated create/move/delete/respawn | No leaked handles, duplicate IDs, or stale resurrection |
 | Dense junction | 32 real players, several occupied vehicles, shared NPCs | Collision divergence, frame time, state age, and correction rate recorded |
-| Crowd hot spot | Real clients inside a venue holding several hundred bot players, with the rest of the server populated | Client entity budget respected; protected sets stay L0; L2/L3 representation and density admission act visibly; client frame time and server per-cell fan-out recorded |
+| Crowd hot spot | Real clients inside a venue holding several hundred bot players, with the rest of the server populated | Client entity budget respected; protected sets stay L0; L2/L3 representation acts visibly and nobody is refused entry; client frame time and server per-cell fan-out recorded |
 | Dispersed world | Same population over distant regions/interiors | Scope/bandwidth changes follow relevance, with no private-instance leakage |
 | Loss and timing | 50-200 ms RTT, 0/1/2/5% loss, jitter and reordering | Correct recovery; bounded queues, stale state, and resync time |
 | Outage/reconnect | Burst loss, producer termination, reconnect mid-action | Single character and authority producer; durable request outcomes retained |
@@ -973,10 +975,22 @@ Routed through a VPN tunnel instead, the same 1,024-player run lost about 10% of
 | 16,384 | design map | 15.2% | 19.3 µs | 60 | 53 kbps | 22% of views skipped, not consistent |
 
 - **Spread out, one process goes past 16,384 players on this machine.** Per-player cost stays flat. The limit that approaches is the world writer: its serial share grows linearly and reaches the 25% budget at about 23,000 players. The parallel stage used about 60% of the tick at 16,384. Adding the transport measured at 2,048–4,096 players (8–14 µs per player per tick), 16,384 players would need about 12 cores, which a 16-core host has; that has not been run.
-- **On one map of fixed size, density binds first, not CPU.** Each player sees more of the others: at 8,192 players on the design map, downstream exceeds the 128 kbps budget at 17.7 µs of CPU. At 16,384, per-client encoding outgrows the tick. This is the crowd problem of section 8.4. Crowd level of detail and density admission address it; splitting the map into regions does not, since the players are still near each other.
+- **On one map of fixed size, density binds first, not CPU.** Each player sees more of the others: at 8,192 players on the design map, downstream exceeds the 128 kbps budget at 17.7 µs of CPU. At 16,384, per-client encoding outgrows the tick. This is the crowd problem of section 8.4. Crowd level of detail addresses it; splitting the map into regions does not, since the players are still near each other.
 - **With real sockets, 8,192 players could not be measured on one machine.** The server and 8,192 bots together held the machine at 88–99% CPU, half of it kernel time on loopback UDP. The bots fell behind, and the server resent unacknowledged state. A real-socket run at that size needs a separate bot machine of about 10 cores and 600 Mbps.
 
 So regional multi-process simulation (section 17.3, F8) is not needed below about 16,000 spread-out players. What limits one map first is per-client density, and section 8.4 covers that.
+
+**With L1 update rates by distance (2026-12-06, section 8.4).** Same machine and runs:
+
+| Run | Downstream per player | CPU per player per tick | Result |
+|---|---:|---:|---|
+| Design map, 4,096 | 100 → 44 kbps | 11.4 → 8.8 µs | all pass |
+| Design map, 8,192 | 142 → 70 kbps | 17.7 → 13.0 µs | all pass (was over the downstream budget) |
+| Design map, 16,384 | 53 → 73–82 kbps | 19.3 → 16.4 µs | views skipped 22% → 0.3–0.8%; still not consistent |
+| Dispersed, 2,048 | 59 → 27 kbps | 7.4 µs | all pass |
+| Hot spot, 2,048 | → 40 kbps | 8.4 µs | all pass |
+
+At 16,384 on the design map, every client is at its 256-entity budget. The edge of each nearest-256 set keeps changing, so a few hundred of 4.1 million bindings are still in flight when the run ends (364 spawns and 350 releases pending, 75 motion mismatches, nothing missing). Past that point, entities beyond the budget need L2 proxies (section 8.4), not faster encoding. On one map, a single process now carries 8,192 players within every budget.
 
 Gaps, in order of closure:
 
@@ -994,7 +1008,7 @@ Gaps, in order of closure:
 | F3: playable freeroam | 8 then 32 players, driving, shared NPCs, supported combat, voice | Dense-junction scenario passes a declared profile; collision mode and combat validation limits documented; certification step C1 |
 | F4: resource platform | Luau runtime integration and the 300-resource budget benchmark (DR-002), SDK, manifests/lockfile, permissions, typed messages, per-resource budgets and profiler, scale-oriented APIs (section 14.5), content pipeline, UI budgets | A sample gamemode installs reproducibly and survives resource faults/restarts and cold-cache joins; the reference gamemodes stay within their per-resource budgets at 2,048 bots |
 | F5: durable gameplay | Character plus vehicle ownership, one purchase/transfer flow, checkpoint write-behind | Retry/crash/outbox recovery suite passes; restore drill and audit trail demonstrated; checkpoint load at 2,048 bots within budget on both database defaults |
-| F6: certified scale | Certification ladder C2–C5 (128 → 2,048 real players through public stress tests) with 2× headless load; crowd level-of-detail and density admission | Dense, dispersed, and crowd-hot-spot profiles meet declared thresholds in an eight-hour soak at each step; publish CPU, memory, bandwidth per player, and operator cost figures |
+| F6: certified scale | Certification ladder C2–C5 (128 → 2,048 real players through public stress tests) with 2× headless load; crowd level-of-detail | Dense, dispersed, and crowd-hot-spot profiles meet declared thresholds in an eight-hour soak at each step; publish CPU, memory, bandwidth per player, and operator cost figures |
 | F7: native fidelity | Track B only where evidence shows benefit | Parser/authority tests, Track A comparison, and negotiated fallback across a simulated build/schema change |
 | F8: optional expansion | Regional split beyond single-process limits (for example over 4,096 dispersed players), additional runtimes | Separate decision record and workload evidence; regional handoff includes moving interaction groups and shard failure |
 | P1: platform alpha | Server binary and container, admin panel, discovery with verified counts, package registry, generated SDK docs, compatibility policy | Third-party operators install, list, update, and roll back a server with no project staff involved; verified counts and delisting work |
@@ -1032,11 +1046,11 @@ Do not commit to release dates or population claims until engine feasibility and
 | How much world/pose data is available for validation? | Build-bound world/pose prototype and measured costs | Limits combat and movement validation strength |
 | Which transport meets the performance needs, and does Luau meet the scripting budgets? | Transport decision record with packets-per-core benchmarks and fault tests; DR-002's 300-resource benchmark | Prevents freezing implementation dependencies; a failed Luau benchmark triggers DR-002's fallback |
 | What real network budget does shared population require? | Component/channel captures in dense real-client scenarios | May revise the 128/256/64 kbps targets and the operator cost model |
-| How many full-fidelity entities can a client handle, and are lightweight proxies possible? | F1 pool and frame-cost measurements; proxy prototype | Sets client entity budgets and density caps; without proxies, concentrated crowds need tighter admission |
+| How many full-fidelity entities can a client handle, and are lightweight proxies possible? | F1 pool and frame-cost measurements; proxy prototype | Sets client entity budgets; without proxies, distant crowd members beyond the budget are summarized or not shown |
 | Can one process reach 2,048 players? | Scale track (world-writer share, per-player CPU and memory) plus the certification ladder | Decides whether regional simulation (F8) becomes necessary sooner |
 | Will community scripts follow scale patterns? | Reference gamemodes, lint rules, profiler adoption on early large servers | Large servers end up bottlenecked by scripts however efficient the core is |
 | Who funds relay and discovery infrastructure? | Relay egress cost model; operator tiers or sponsorship options | Without funding, DDoS protection falls back to each operator |
-| What density can be certified on target hardware? | Dense/dispersed F6 profiles with real clients | Sets an honest player and entity admission policy |
+| What density can be certified on target hardware? | Dense/dispersed F6 profiles with real clients | Sets an honest server player limit and client entity budgets |
 | Can Track B updates and downgrade paths be maintained? | Supported-build matrix and state conversion tests | Some features must be disabled after patches |
 | Is regional simulation justified by actual bottlenecks? | Profile one-process CPU, memory, bandwidth, and script costs first | Defer distributed authority complexity |
 
@@ -1054,7 +1068,7 @@ Every decision record should state alternatives, evidence, chosen limitations, r
 | 32-bit slot/generation ID | Replaced by session-scoped non-reused IDs; compact wire representation deferred (section 6) |
 | Immediate revoke/grant; driver always controls | Replaced by prepare/commit/epoch fencing and a physics-policy-dependent driver preference (section 7) |
 | 128 m grid, distance tiers, hysteresis, dormancy | Retained as measurable experiments (section 8) |
-| Hard 256-entity drop rule and unlimited always-relevant sets | Replaced by protected interactions, bounded pins, and admission policy (section 8) |
+| Hard 256-entity drop rule and unlimited always-relevant sets | Replaced by protected interactions, bounded pins, and crowd level-of-detail (section 8) |
 | Custom crypto/reliability and one packet per tick | Established transport evaluation, independent channels, paced sends, bounded queues (section 9) |
 | Packet acknowledgments as sufficient baselines | Require usable-state acknowledgment and explicit recovery (section 9) |
 | Shared delta serialization | Retained with schema/visibility/quantization-aware cache keys and memory bounds (section 9) |
@@ -1080,7 +1094,7 @@ v0.2 fixed many correctness problems in v0.1, but it treated scale as research t
 | No server concurrency model; a single world scheduler implied | Tick pipeline with one logical writer and parallel I/O, relevance, encoding, and scripts (section 4.1) |
 | Per-client baseline storage unspecified | Shared per-entity history with per-client acknowledged revisions (section 4.2) |
 | Compact wire IDs deferred | Per-connection ghost indices with stale-packet protection (section 6.1) |
-| Per-client entity cap as the only density tool | Crowd level-of-detail L0–L3, density admission, event instances; client entity budgets from adapter measurements (sections 5, 8.4) |
+| Per-client entity cap as the only density tool | Crowd level-of-detail L0–L3 with no place-based admission; client entity budgets from adapter measurements (sections 5, 8.4) |
 | Relevance computed by per-client queries | Cell subscriptions plus incremental per-client filtering (section 8.1) |
 | Bandwidth reduction limited to deltas and quantization | Send-on-divergence, precision by distance, packing, evaluated entropy coding, byte attribution (section 9.5) |
 | Socket I/O unspecified | Batched, multi-threaded I/O with pacing (section 9.6) |
