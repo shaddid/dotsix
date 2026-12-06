@@ -5,7 +5,7 @@
 //! moves, creates, and destroys server-controlled entities, which the writer
 //! applies at its next Apply in source-tick order (DR-003).
 
-use dotsix_protocol::ids::EntityRef;
+use dotsix_protocol::ids::{ConnectionId, EntityRef};
 use dotsix_protocol::msg::{EntityKind, MotionState};
 
 use crate::view::TickView;
@@ -32,6 +32,21 @@ pub enum Command {
     },
     /// Destroy an entity; applied last in Apply (DR-003).
     Destroy {
+        /// The entity.
+        entity: EntityRef,
+    },
+    /// Declare that a client interacts with an entity, so it stays fully
+    /// replicated to that client at any distance (section 8.4).
+    Pin {
+        /// The client.
+        conn: ConnectionId,
+        /// The entity.
+        entity: EntityRef,
+    },
+    /// End a pin.
+    Unpin {
+        /// The client.
+        conn: ConnectionId,
         /// The entity.
         entity: EntityRef,
     },

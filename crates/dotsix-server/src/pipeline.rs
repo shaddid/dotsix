@@ -310,6 +310,8 @@ pub struct WriterMetrics {
     pub reports_rejected: [u64; 4],
     /// Script commands applied.
     pub commands: u64,
+    /// Pin commands refused: unknown entity, or the client's pins full.
+    pub pins_refused: u64,
     /// View pool counters.
     pub views: ViewPoolStats,
     /// Heap allocations during Apply and Seal, after `measure_from_tick`.
@@ -774,6 +776,14 @@ fn run_writer(
                         let _ = world.spawn(kind, model, motion, None);
                     }
                     Command::Destroy { entity } => destroys.push(entity),
+                    Command::Pin { conn, entity } => {
+                        if world.pin(conn, entity).is_err() {
+                            metrics.pins_refused += 1;
+                        }
+                    }
+                    Command::Unpin { conn, entity } => {
+                        world.unpin(conn, entity);
+                    }
                 }
             }
             recyclers.commands.put(buffer.commands);
