@@ -483,10 +483,12 @@ pub fn encode_prepared_state(
     writer: &mut BitWriter,
     config: &WireConfig,
     seq: u16,
+    tick: u16,
     entries: &[PreparedEntry],
 ) -> Result<(), EncodeError> {
     validate_state_entries(entries, config, |entry| entry.ghost, PreparedEntry::mask)?;
     writer.write_bits(u64::from(seq), 16);
+    writer.write_bits(u64::from(tick), 16);
     writer.write_varint(entries.len() as u64);
     for entry in entries {
         write_state_entry(
@@ -504,6 +506,10 @@ pub fn encode_prepared_state(
 pub struct StatePacket {
     /// Packet sequence number; ghost bindings and staleness are judged by it.
     pub seq: u16,
+    /// Low 16 bits of the server tick whose state the entries carry, which
+    /// clients interpolate by (section 11.2). Unlike `seq`, it advances every
+    /// tick whether or not a packet was sent.
+    pub tick: u16,
     /// Entries in strictly increasing ghost-index order.
     pub entries: Vec<StateEntry>,
 }
@@ -808,6 +814,7 @@ impl WireMessage for StatePacket {
     fn encode(&self, writer: &mut BitWriter, config: &WireConfig) -> Result<(), EncodeError> {
         validate_state_entries(&self.entries, config, |entry| entry.ghost, StateEntry::mask)?;
         writer.write_bits(u64::from(self.seq), 16);
+        writer.write_bits(u64::from(self.tick), 16);
         writer.write_varint(self.entries.len() as u64);
         for entry in &self.entries {
             let codes = [
@@ -841,6 +848,7 @@ impl WireMessage for StatePacket {
         config: &WireConfig,
     ) -> Result<(), DecodeError> {
         self.seq = read_u16_bits(reader)?;
+        self.tick = read_u16_bits(reader)?;
         let count = reader.read_varint_max(u64::from(config.max_state_entries))? as usize;
         // Each entry needs at least a ghost index and a field mask, so a claimed
         // count cannot reserve more memory than the input could fill.
@@ -1104,6 +1112,7 @@ mod tests {
     fn state_packet_round_trips_partial_entries() {
         let packet = StatePacket {
             seq: 3,
+            tick: 65_535,
             entries: vec![
                 StateEntry::full(GhostIndex(2), motion()),
                 StateEntry {
@@ -1142,7 +1151,11 @@ mod tests {
             rotation: None,
             velocity: None,
         };
-        let packet = |entries| StatePacket { seq: 10, entries };
+        let packet = |entries| StatePacket {
+            seq: 10,
+            tick: 4,
+            entries,
+        };
         let cases = [
             (
                 packet(vec![entry(4), entry(4)]),
@@ -1189,6 +1202,7 @@ mod tests {
         let encode = |ghosts: &[u64], mask: u64| {
             let mut writer = BitWriter::new();
             writer.write_bits(10, 16);
+            writer.write_bits(4, 16);
             writer.write_varint(ghosts.len() as u64);
             for &ghost in ghosts {
                 writer.write_bits(ghost, bits);
@@ -1377,13 +1391,14 @@ mod tests {
         let config = config();
         let packet = StatePacket {
             seq: 0,
+            tick: 0,
             entries: vec![StateEntry::full(GhostIndex(0), motion())],
         };
         let mut writer = BitWriter::new();
         packet.encode(&mut writer, &config).unwrap();
-        // Header: 16 seq + 8 count. Entry: 10 ghost + 3 mask + 62 position
+        // Header: 16 seq + 16 tick + 8 count. Entry: 10 ghost + 3 mask + 62 position
         // + 32 rotation + 1 escape + 36 velocity.
-        assert_eq!(writer.bit_len(), 24 + 10 + 3 + 62 + 32 + 37);
+        assert_eq!(writer.bit_len(), 40 + 10 + 3 + 62 + 32 + 37);
     }
 
     #[test]
@@ -1400,6 +1415,7 @@ mod tests {
         ];
         let packet = StatePacket {
             seq: 77,
+            tick: 9,
             entries: entries.clone(),
         };
         let prepared: Vec<PreparedEntry> = entries
@@ -1412,15 +1428,15 @@ mod tests {
             })
             .collect();
         let mut writer = BitWriter::new();
-        encode_prepared_state(&mut writer, &config, 77, &prepared).unwrap();
+        encode_prepared_state(&mut writer, &config, 77, 9, &prepared).unwrap();
         let bits: u32 = prepared.iter().map(|entry| entry.bits(&config)).sum();
-        assert_eq!(writer.bit_len(), 16 + 8 + bits as usize);
+        assert_eq!(writer.bit_len(), 16 + 16 + 8 + bits as usize);
         assert_eq!(writer.finish(), packet.to_bytes(&config).unwrap());
 
         let mut unsorted = prepared.clone();
         unsorted.reverse();
         assert_eq!(
-            encode_prepared_state(&mut BitWriter::new(), &config, 0, &unsorted),
+            encode_prepared_state(&mut BitWriter::new(), &config, 0, 0, &unsorted),
             Err(EncodeError::EntriesNotSorted)
         );
     }
@@ -1430,12 +1446,14 @@ mod tests {
         let config = config();
         let first = StatePacket {
             seq: 1,
+            tick: 1,
             entries: (0..20)
                 .map(|i| StateEntry::full(GhostIndex(i), motion()))
                 .collect(),
         };
         let second = StatePacket {
             seq: 2,
+            tick: 3,
             entries: vec![StateEntry::full(GhostIndex(3), motion())],
         };
         let mut reused = StatePacket::default();

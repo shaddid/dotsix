@@ -1,0 +1,16 @@
+[package]
+name = "dotsix-client-core"
+description = "Engine-independent dotsix client: protocol session, server clock, and remote-entity interpolation (plan sections 11.1 and 11.2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Runs inside the player's game process: only the protocol, no I/O, no
+# threads, no clock of its own. The engine adapter supplies time and bytes.
+[dependencies]
+dotsix-protocol = { path = "../dotsix-protocol" }
+
+[lints]
+workspace = true

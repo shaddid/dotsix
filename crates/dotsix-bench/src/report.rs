@@ -156,6 +156,14 @@ pub fn print(title: &str, scenario: &Scenario, outcome: &Outcome) {
         outcome.bot_stats.decode_errors + outcome.bot_stats.protocol_errors,
         dropped
     );
+    let bots = &outcome.bot_stats;
+    let share = |count: u64| 100.0 * count as f64 / bots.sampled.max(1) as f64;
+    println!(
+        "  interpolation of remote players (client-core, as bots would draw them): {} samples; {:.2}% extrapolated past the newest state, {:.3}% stale",
+        bots.sampled,
+        share(bots.extrapolated),
+        share(bots.stale)
+    );
 }
 
 /// Evaluates `measures` against the section 10.1 budgets, prints the
