@@ -29,7 +29,9 @@ use core::fmt;
 use crate::bitstream::{BitReader, BitWriter, DecodeError};
 use crate::ghost::{GhostIndex, index_bits};
 use crate::ids::{AuthorityEpoch, EntityRef, WorldSessionEpoch};
-use crate::quant::{AxisQuantizer, PositionProfile, QuantizeError, QuatCodec, VelocityCodec};
+use crate::quant::{
+    AxisQuantizer, FieldCode, PositionProfile, QuantizeError, QuatCodec, VelocityCodec,
+};
 
 /// Width of the message-type tag on the lifecycle channels; leaves room for
 /// later message types without changing the framing.
@@ -163,6 +165,25 @@ pub trait WireMessage: Sized {
         let message = Self::decode(&mut reader, config)?;
         reader.finish()?;
         Ok(message)
+    }
+
+    /// Reads one message into `self`, reusing its allocations where the
+    /// message type has any, so steady-state decoding need not allocate.
+    /// On error, `self` holds an unspecified but valid message.
+    fn decode_into(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        config: &WireConfig,
+    ) -> Result<(), DecodeError> {
+        *self = Self::decode(reader, config)?;
+        Ok(())
+    }
+
+    /// Like [`from_bytes`](Self::from_bytes), into `self`.
+    fn decode_bytes_into(&mut self, bytes: &[u8], config: &WireConfig) -> Result<(), DecodeError> {
+        let mut reader = BitReader::new(bytes);
+        self.decode_into(&mut reader, config)?;
+        reader.finish()
     }
 }
 
@@ -369,8 +390,117 @@ impl StateEntry {
     }
 }
 
+/// A state entry whose fields were already encoded with the connection's
+/// [`WireConfig`], so one quantization can serve many clients (DR-003's
+/// shared encoding cache). Written by [`encode_prepared_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedEntry {
+    /// The entity, by ghost index.
+    pub ghost: GhostIndex,
+    /// Position code from [`PositionProfile::code`], if changed.
+    pub position: Option<FieldCode>,
+    /// Rotation code from [`QuatCodec::code`], if changed.
+    pub rotation: Option<FieldCode>,
+    /// Velocity code from [`VelocityCodec::code`], if changed.
+    pub velocity: Option<FieldCode>,
+}
+
+impl PreparedEntry {
+    fn mask(&self) -> u64 {
+        let mut mask = 0;
+        if self.position.is_some() {
+            mask |= FIELD_POSITION;
+        }
+        if self.rotation.is_some() {
+            mask |= FIELD_ROTATION;
+        }
+        if self.velocity.is_some() {
+            mask |= FIELD_VELOCITY;
+        }
+        mask
+    }
+
+    /// Bits this entry occupies in a packet.
+    pub fn bits(&self, config: &WireConfig) -> u32 {
+        config.ghost_bits()
+            + FIELD_BITS
+            + [self.position, self.rotation, self.velocity]
+                .iter()
+                .flatten()
+                .map(FieldCode::len)
+                .sum::<u32>()
+    }
+}
+
+fn validate_state_entries<T>(
+    entries: &[T],
+    config: &WireConfig,
+    ghost: impl Fn(&T) -> GhostIndex,
+    mask: impl Fn(&T) -> u64,
+) -> Result<(), EncodeError> {
+    if entries.len() > usize::from(config.max_state_entries) {
+        return Err(EncodeError::TooManyItems);
+    }
+    if entries
+        .windows(2)
+        .any(|pair| ghost(&pair[0]) >= ghost(&pair[1]))
+    {
+        return Err(EncodeError::EntriesNotSorted);
+    }
+    if entries.iter().any(|entry| mask(entry) == 0) {
+        return Err(EncodeError::EmptyEntry);
+    }
+    Ok(())
+}
+
+fn write_state_entry(
+    writer: &mut BitWriter,
+    config: &WireConfig,
+    ghost: GhostIndex,
+    codes: [Option<FieldCode>; 3],
+) -> Result<(), EncodeError> {
+    write_ghost(writer, ghost, config)?;
+    let mut mask = 0;
+    for (bit, code) in [FIELD_POSITION, FIELD_ROTATION, FIELD_VELOCITY]
+        .into_iter()
+        .zip(&codes)
+    {
+        if code.is_some() {
+            mask |= bit;
+        }
+    }
+    writer.write_bits(mask, FIELD_BITS);
+    for code in codes.iter().flatten() {
+        code.write(writer);
+    }
+    Ok(())
+}
+
+/// Writes a [`StatePacket`] from prepared entries; the bytes are identical to
+/// encoding the same entries as a `StatePacket`. Entries must be sorted by
+/// ghost index, non-empty, and encoded with `config`.
+pub fn encode_prepared_state(
+    writer: &mut BitWriter,
+    config: &WireConfig,
+    seq: u16,
+    entries: &[PreparedEntry],
+) -> Result<(), EncodeError> {
+    validate_state_entries(entries, config, |entry| entry.ghost, PreparedEntry::mask)?;
+    writer.write_bits(u64::from(seq), 16);
+    writer.write_varint(entries.len() as u64);
+    for entry in entries {
+        write_state_entry(
+            writer,
+            config,
+            entry.ghost,
+            [entry.position, entry.rotation, entry.velocity],
+        )?;
+    }
+    Ok(())
+}
+
 /// One unreliable state datagram's payload.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct StatePacket {
     /// Packet sequence number; ghost bindings and staleness are judged by it.
     pub seq: u16,
@@ -392,7 +522,7 @@ pub struct MotionReport {
 
 /// One unreliable client datagram: an acknowledgment and motion reports
 /// share it, so neither costs a datagram of its own (section 9.5).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ClientStatePacket {
     /// Client packet sequence number; the server ignores reports older than
     /// one it has already accepted for the same entity and epoch.
@@ -415,7 +545,7 @@ pub struct AckBlock {
 
 /// Acknowledges state packets the client decoded and retained (section 9.2).
 /// Transport receipt alone is not acknowledged.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StateAck {
     /// Runs newest first, separated by at least one missing sequence number
     /// and spanning less than [`MAX_ACK_SPAN`] in total.
@@ -463,34 +593,32 @@ impl StateAck {
             .flat_map(|block| (0..block.len).map(move |i| block.newest.wrapping_sub(i)))
     }
 
-    /// Offsets of each block's newest and oldest number from the first
-    /// block's newest number, or `None` if the blocks are malformed.
-    fn validated_offsets(&self, max_blocks: u16) -> Option<Vec<(u32, u32)>> {
-        let first = self.blocks.first()?;
+    /// Whether the blocks are non-empty runs, newest first, separated by gaps,
+    /// within [`MAX_ACK_SPAN`], and at most `max_blocks` of them.
+    fn is_valid(&self, max_blocks: u16) -> bool {
+        let Some(first) = self.blocks.first() else {
+            return false;
+        };
         if self.blocks.len() > usize::from(max_blocks) {
-            return None;
+            return false;
         }
-        let mut offsets = Vec::with_capacity(self.blocks.len());
         let mut previous_oldest: Option<u32> = None;
         for block in &self.blocks {
             if block.len == 0 {
-                return None;
+                return false;
             }
             let newest = u32::from(first.newest.wrapping_sub(block.newest));
-            if let Some(previous) = previous_oldest {
-                // At least one missing number between runs, and no wrapping past the first.
-                if newest < previous + 2 {
-                    return None;
-                }
+            // At least one missing number between runs, and no wrapping past the first.
+            if previous_oldest.is_some_and(|previous| newest < previous + 2) {
+                return false;
             }
             let oldest = newest + u32::from(block.len) - 1;
             if oldest >= MAX_ACK_SPAN {
-                return None;
+                return false;
             }
-            offsets.push((newest, oldest));
             previous_oldest = Some(oldest);
         }
-        Some(offsets)
+        true
     }
 }
 
@@ -678,45 +806,48 @@ impl WireMessage for ClientLifecycle {
 
 impl WireMessage for StatePacket {
     fn encode(&self, writer: &mut BitWriter, config: &WireConfig) -> Result<(), EncodeError> {
-        if self.entries.len() > usize::from(config.max_state_entries) {
-            return Err(EncodeError::TooManyItems);
-        }
-        if self
-            .entries
-            .windows(2)
-            .any(|pair| pair[0].ghost >= pair[1].ghost)
-        {
-            return Err(EncodeError::EntriesNotSorted);
-        }
-        if self.entries.iter().any(|entry| entry.mask() == 0) {
-            return Err(EncodeError::EmptyEntry);
-        }
-
+        validate_state_entries(&self.entries, config, |entry| entry.ghost, StateEntry::mask)?;
         writer.write_bits(u64::from(self.seq), 16);
         writer.write_varint(self.entries.len() as u64);
         for entry in &self.entries {
-            write_ghost(writer, entry.ghost, config)?;
-            writer.write_bits(entry.mask(), FIELD_BITS);
-            if let Some(position) = entry.position {
-                config.position.write(writer, position)?;
-            }
-            if let Some(rotation) = entry.rotation {
-                config.rotation.write(writer, rotation)?;
-            }
-            if let Some(velocity) = entry.velocity {
-                config.velocity.write(writer, velocity)?;
-            }
+            let codes = [
+                entry
+                    .position
+                    .map(|position| config.position.code(position))
+                    .transpose()?,
+                entry
+                    .rotation
+                    .map(|rotation| config.rotation.code(rotation))
+                    .transpose()?,
+                entry
+                    .velocity
+                    .map(|velocity| config.velocity.code(velocity))
+                    .transpose()?,
+            ];
+            write_state_entry(writer, config, entry.ghost, codes)?;
         }
         Ok(())
     }
 
     fn decode(reader: &mut BitReader<'_>, config: &WireConfig) -> Result<Self, DecodeError> {
-        let seq = read_u16_bits(reader)?;
+        let mut packet = Self::default();
+        packet.decode_into(reader, config)?;
+        Ok(packet)
+    }
+
+    fn decode_into(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        config: &WireConfig,
+    ) -> Result<(), DecodeError> {
+        self.seq = read_u16_bits(reader)?;
         let count = reader.read_varint_max(u64::from(config.max_state_entries))? as usize;
         // Each entry needs at least a ghost index and a field mask, so a claimed
         // count cannot reserve more memory than the input could fill.
         let min_entry_bits = (config.ghost_bits() + FIELD_BITS) as usize;
-        let mut entries = Vec::with_capacity(count.min(reader.remaining_bits() / min_entry_bits));
+        let entries = &mut self.entries;
+        entries.clear();
+        entries.reserve(count.min(reader.remaining_bits() / min_entry_bits));
         let mut previous: Option<GhostIndex> = None;
         for _ in 0..count {
             let ghost = read_ghost(reader, config)?;
@@ -744,7 +875,7 @@ impl WireMessage for StatePacket {
                 velocity,
             });
         }
-        Ok(Self { seq, entries })
+        Ok(())
     }
 }
 
@@ -775,14 +906,26 @@ impl WireMessage for ClientStatePacket {
     }
 
     fn decode(reader: &mut BitReader<'_>, config: &WireConfig) -> Result<Self, DecodeError> {
-        let seq = read_u16_bits(reader)?;
-        let ack = if reader.read_bool()? {
-            Some(StateAck::decode(reader, config)?)
+        let mut packet = Self::default();
+        packet.decode_into(reader, config)?;
+        Ok(packet)
+    }
+
+    fn decode_into(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        config: &WireConfig,
+    ) -> Result<(), DecodeError> {
+        self.seq = read_u16_bits(reader)?;
+        if reader.read_bool()? {
+            self.ack
+                .get_or_insert_with(StateAck::default)
+                .decode_into(reader, config)?;
         } else {
-            None
-        };
+            self.ack = None;
+        }
         let count = reader.read_varint_max(u64::from(config.max_motion_reports))? as usize;
-        let mut reports = Vec::with_capacity(count);
+        self.reports.clear();
         let mut previous: Option<GhostIndex> = None;
         for _ in 0..count {
             let ghost = read_ghost(reader, config)?;
@@ -790,24 +933,27 @@ impl WireMessage for ClientStatePacket {
                 return Err(DecodeError::InvalidValue);
             }
             previous = Some(ghost);
-            reports.push(MotionReport {
+            self.reports.push(MotionReport {
                 ghost,
                 epoch: AuthorityEpoch(read_u32(reader)?),
                 motion: MotionState::decode(reader, config)?,
             });
         }
-        Ok(Self { seq, ack, reports })
+        Ok(())
     }
 }
 
 impl WireMessage for StateAck {
     fn encode(&self, writer: &mut BitWriter, config: &WireConfig) -> Result<(), EncodeError> {
-        let offsets = self
-            .validated_offsets(config.max_ack_blocks)
-            .ok_or(EncodeError::InvalidAck)?;
+        if !self.is_valid(config.max_ack_blocks) {
+            return Err(EncodeError::InvalidAck);
+        }
         writer.write_varint(self.blocks.len() as u64);
+        let first = self.blocks[0].newest;
         let mut previous_oldest: Option<u32> = None;
-        for (block, (newest, oldest)) in self.blocks.iter().zip(offsets) {
+        for block in &self.blocks {
+            let newest = u32::from(first.wrapping_sub(block.newest));
+            let oldest = newest + u32::from(block.len) - 1;
             match previous_oldest {
                 None => writer.write_bits(u64::from(block.newest), 16),
                 // Missing numbers between runs, minus the one that must exist.
@@ -820,12 +966,23 @@ impl WireMessage for StateAck {
     }
 
     fn decode(reader: &mut BitReader<'_>, config: &WireConfig) -> Result<Self, DecodeError> {
+        let mut ack = Self::default();
+        ack.decode_into(reader, config)?;
+        Ok(ack)
+    }
+
+    fn decode_into(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        config: &WireConfig,
+    ) -> Result<(), DecodeError> {
         let count = reader.read_varint_max(u64::from(config.max_ack_blocks))? as usize;
         if count == 0 {
             return Err(DecodeError::InvalidValue);
         }
         let span = u64::from(MAX_ACK_SPAN);
-        let mut blocks = Vec::with_capacity(count);
+        let blocks = &mut self.blocks;
+        blocks.clear();
         let mut first_newest = 0u16;
         let mut previous_oldest: Option<u64> = None;
         for _ in 0..count {
@@ -848,7 +1005,7 @@ impl WireMessage for StateAck {
             });
             previous_oldest = Some(oldest);
         }
-        Ok(Self { blocks })
+        Ok(())
     }
 }
 
@@ -1227,6 +1384,82 @@ mod tests {
         // Header: 16 seq + 8 count. Entry: 10 ghost + 3 mask + 62 position
         // + 32 rotation + 1 escape + 36 velocity.
         assert_eq!(writer.bit_len(), 24 + 10 + 3 + 62 + 32 + 37);
+    }
+
+    #[test]
+    fn prepared_entries_encode_like_state_packets() {
+        let config = config();
+        let entries = vec![
+            StateEntry::full(GhostIndex(2), motion()),
+            StateEntry {
+                ghost: GhostIndex(40),
+                position: None,
+                rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                velocity: Some([300.0, 0.0, 0.0]),
+            },
+        ];
+        let packet = StatePacket {
+            seq: 77,
+            entries: entries.clone(),
+        };
+        let prepared: Vec<PreparedEntry> = entries
+            .iter()
+            .map(|entry| PreparedEntry {
+                ghost: entry.ghost,
+                position: entry.position.map(|p| config.position.code(p).unwrap()),
+                rotation: entry.rotation.map(|r| config.rotation.code(r).unwrap()),
+                velocity: entry.velocity.map(|v| config.velocity.code(v).unwrap()),
+            })
+            .collect();
+        let mut writer = BitWriter::new();
+        encode_prepared_state(&mut writer, &config, 77, &prepared).unwrap();
+        let bits: u32 = prepared.iter().map(|entry| entry.bits(&config)).sum();
+        assert_eq!(writer.bit_len(), 16 + 8 + bits as usize);
+        assert_eq!(writer.finish(), packet.to_bytes(&config).unwrap());
+
+        let mut unsorted = prepared.clone();
+        unsorted.reverse();
+        assert_eq!(
+            encode_prepared_state(&mut BitWriter::new(), &config, 0, &unsorted),
+            Err(EncodeError::EntriesNotSorted)
+        );
+    }
+
+    #[test]
+    fn decode_into_reuses_and_matches_decode() {
+        let config = config();
+        let first = StatePacket {
+            seq: 1,
+            entries: (0..20)
+                .map(|i| StateEntry::full(GhostIndex(i), motion()))
+                .collect(),
+        };
+        let second = StatePacket {
+            seq: 2,
+            entries: vec![StateEntry::full(GhostIndex(3), motion())],
+        };
+        let mut reused = StatePacket::default();
+        reused
+            .decode_bytes_into(&first.to_bytes(&config).unwrap(), &config)
+            .unwrap();
+        let capacity = reused.entries.capacity();
+        let bytes = second.to_bytes(&config).unwrap();
+        reused.decode_bytes_into(&bytes, &config).unwrap();
+        assert_eq!(reused, StatePacket::from_bytes(&bytes, &config).unwrap());
+        assert_eq!(reused.entries.capacity(), capacity);
+
+        let client = ClientStatePacket {
+            seq: 5,
+            ack: StateAck::from_received(&[1, 2, 4], 16),
+            reports: vec![],
+        };
+        let mut reused = ClientStatePacket::default();
+        let bytes = client.to_bytes(&config).unwrap();
+        reused.decode_bytes_into(&bytes, &config).unwrap();
+        assert_eq!(reused.ack, client.ack);
+        let mut trailing = bytes.clone();
+        trailing.push(1);
+        assert!(reused.decode_bytes_into(&trailing, &config).is_err());
     }
 
     #[test]

@@ -5,8 +5,11 @@
 //! budgets, allocations, and a consistency check.
 //!
 //! ```text
-//! cargo run --release -p dotsix-bench --bin skeleton -- [--seconds S] [--only CLIENTS]
+//! cargo run --release -p dotsix-bench --bin skeleton -- [--seconds S] [--only CLIENTS] [--threads N]
 //! ```
+//!
+//! `--threads` sizes the server as if the machine had `N` hardware threads
+//! (default: all of them), for runs pinned to a subset of cores.
 
 use dotsix_bench::{Outcome, Scenario, run, verify};
 use dotsix_protocol::ids::WorldSessionEpoch;
@@ -77,14 +80,16 @@ const DESIGN_CLIENTS: f32 = 2_048.0;
 const DESIGN_NPCS: f32 = 10_000.0;
 const DESIGN_HALF_EXTENT: f32 = 2_000.0;
 
-fn scenario(clients: usize, hotspot: bool, seconds: u64) -> Scenario {
-    let threads = std::thread::available_parallelism().map_or(8, usize::from);
+fn scenario(clients: usize, hotspot: bool, seconds: u64, threads: usize) -> Scenario {
     // Leave the bots their own threads on a shared machine.
     let mut server = ServerConfig::provisional(
         WorldSessionEpoch(1),
         threads.saturating_sub(BOT_THREADS).max(2),
     );
     server.alloc_counter = Some(counting::count);
+    let ticks_per_second = (1.0 / server.tick_interval.as_secs_f64()).round() as u64;
+    // Count allocations over the second half of the run, after buffers warm up.
+    server.measure_from_tick = seconds * ticks_per_second / 2;
     // Fixed density: the area and NPC count scale with the client count.
     let scale = clients as f32 / DESIGN_CLIENTS;
     let half_extent = DESIGN_HALF_EXTENT * scale.sqrt();
@@ -92,7 +97,6 @@ fn scenario(clients: usize, hotspot: bool, seconds: u64) -> Scenario {
     // 5% of NPCs change per tick (DR-003 evidence item 2).
     server.workload.moves_per_tick = npcs / 20;
     server.workload.half_extent = half_extent;
-    let ticks_per_second = (1.0 / server.tick_interval.as_secs_f64()).round() as u64;
     Scenario {
         clients,
         npcs,
@@ -129,13 +133,16 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
     let mut ingest = Histogram::new();
     let mut send = Histogram::new();
     let mut io_allocations = 0;
+    let mut transport_allocations = 0;
     let mut dropped = 0;
     for io in &report.io {
         ingest.merge(&io.ingest);
         send.merge(&io.send);
         io_allocations += io.allocations;
+        transport_allocations += io.transport_allocations;
         dropped += io.dropped_proposals + io.dropped_inbound;
     }
+    let bound: usize = report.clients.iter().map(|c| c.bindings.len()).sum();
     let mut client_stats = dotsix_server::replication::ClientStats::default();
     for client in &report.clients {
         client_stats.add(&client.stats);
@@ -161,16 +168,22 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
     row("2+3 serial", &writer.serial);
     row("4 scripts", &report.script.run);
     row("5 relevance (wall)", &stage.relevance);
-    row("6 encode (wall)", &stage.encode);
+    row("6a encode cache (wall)", &stage.cache);
+    row("6b encode (wall)", &stage.encode);
     row("dispatch and routing", &stage.dispatch);
     row("1 ingest (per I/O thread)", &ingest);
     row("7 send (per I/O thread)", &send);
 
+    // The cache pass runs on the whole pool; its wall time understates its CPU
+    // by at most the pool width, so count it at full width.
+    let cache_cpu_us = stage.cache.sum() as f64 * scenario.server.compute_threads as f64;
     let framework_us = writer.serial.sum() as f64
         + stage.dispatch.sum() as f64
+        + cache_cpu_us
         + (client_stats.relevance_ns + client_stats.encode_ns) as f64 / 1_000.0
         + ingest.sum() as f64
         + send.sum() as f64;
+    let per_player = |us: f64| us / ticks / clients;
     let elapsed = report.elapsed.as_secs_f64();
     println!(
         "  serial share of tick: p99 {:.1}%, max {:.1}% (budget 25%)",
@@ -183,9 +196,24 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
         framework_us / 1e6 / elapsed
     );
     println!(
-        "  downstream: {:.1} kbps per player; {:.1} entries per client per tick",
+        "    per player per tick (µs): relevance {:.2}, encode {:.2}, cache {:.2}, serial {:.2}, dispatch {:.2}, I/O {:.2}",
+        per_player(client_stats.relevance_ns as f64 / 1_000.0),
+        per_player(client_stats.encode_ns as f64 / 1_000.0),
+        per_player(cache_cpu_us),
+        per_player(writer.serial.sum() as f64),
+        per_player(stage.dispatch.sum() as f64),
+        per_player((ingest.sum() + send.sum()) as f64)
+    );
+    println!(
+        "  downstream: {:.1} kbps per player; {:.1} entries per client per tick; {:.0} bound per client at the end; {:.0} encodings cached per tick",
         client_stats.bytes as f64 * 8.0 / elapsed / clients / 1_000.0,
-        client_stats.entries as f64 / ticks / clients
+        client_stats.entries as f64 / ticks / clients,
+        bound as f64 / clients,
+        stage.cache_updates as f64 / stage.views.max(1) as f64
+    );
+    println!(
+        "  bots: {:.2} cores busy on the same machine",
+        outcome.bot_busy.as_secs_f64() / elapsed
     );
     println!(
         "  overruns {}, views skipped {} of {}, coordinator lag p99 {} ticks, extra view buffers {}, full copies {}",
@@ -196,11 +224,18 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
         writer.views.extra_buffers,
         writer.views.full_copies
     );
+    let measured = writer.measured_ticks.max(1) as f64;
     println!(
-        "  allocations per tick: writer {:.1}, phases 5-6 {:.1}, I/O {:.1}",
-        writer.allocations as f64 / ticks,
-        stage.allocations as f64 / ticks,
-        io_allocations as f64 / ticks
+        "  allocations per tick over the last {} ticks: writer {:.2} (seal {:.2}), phases 5-6 {:.2} (relevance {:.2}, encode {:.2}), scripts {:.2}, I/O {:.2}; loopback transport {:.0}",
+        writer.measured_ticks,
+        writer.allocations as f64 / measured,
+        writer.seal_allocations as f64 / measured,
+        stage.allocations as f64 / measured,
+        stage.relevance_allocations as f64 / measured,
+        stage.encode_allocations as f64 / measured,
+        report.script.allocations as f64 / measured,
+        io_allocations as f64 / measured,
+        transport_allocations as f64 / measured
     );
     let check = verify(outcome);
     println!(
@@ -216,13 +251,15 @@ fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
 fn main() {
     let mut seconds = 10;
     let mut only = None;
+    let mut threads = std::thread::available_parallelism().map_or(8, usize::from);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(seconds),
             "--only" => only = args.next().and_then(|v| v.parse().ok()),
+            "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(threads),
             _ => {
-                eprintln!("usage: skeleton [--seconds S] [--only CLIENTS]");
+                eprintln!("usage: skeleton [--seconds S] [--only CLIENTS] [--threads N]");
                 std::process::exit(2);
             }
         }
@@ -233,7 +270,7 @@ fn main() {
         None => vec![256, 512, 1_024, 2_048],
     };
     for &clients in &counts {
-        let scenario = scenario(clients, false, seconds);
+        let scenario = scenario(clients, false, seconds, threads);
         let outcome = run(&scenario).expect("server starts");
         report(
             &format!("dispersed, {clients} clients"),
@@ -242,7 +279,7 @@ fn main() {
         );
     }
     if only.is_none() {
-        let scenario = scenario(2_048, true, seconds);
+        let scenario = scenario(2_048, true, seconds, threads);
         let outcome = run(&scenario).expect("server starts");
         report("hot spot, 2048 clients", &scenario, &outcome);
     }

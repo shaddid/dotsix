@@ -74,6 +74,17 @@ impl BitWriter {
         }
     }
 
+    /// Creates an empty writer that writes into `buffer`, keeping its
+    /// allocation; [`finish`](Self::finish) hands the buffer back.
+    pub fn reuse(mut buffer: Vec<u8>) -> Self {
+        buffer.clear();
+        Self {
+            bytes: buffer,
+            scratch: 0,
+            scratch_bits: 0,
+        }
+    }
+
     /// Clears the writer but keeps its allocation.
     pub fn clear(&mut self) {
         self.bytes.clear();

@@ -28,6 +28,47 @@ impl fmt::Display for QuantizeError {
 
 impl std::error::Error for QuantizeError {}
 
+/// An encoded field: up to 128 bits in the order a [`BitWriter`] would write
+/// them. Quantizing once into a code and copying the code into many packets
+/// is how the server shares encoding work between clients (DR-003).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FieldCode {
+    bits: u128,
+    len: u32,
+}
+
+impl FieldCode {
+    /// Number of bits in the code.
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Whether the code holds no bits.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Appends the low `bits` bits of `value`.
+    fn push(&mut self, value: u64, bits: u32) {
+        debug_assert!(bits <= 64 && self.len + bits <= 128);
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        self.bits |= u128::from(value & mask) << self.len;
+        self.len += bits;
+    }
+
+    /// Writes the code's bits.
+    pub fn write(&self, writer: &mut BitWriter) {
+        writer.write_bits(self.bits as u64, self.len.min(64));
+        if self.len > 64 {
+            writer.write_bits((self.bits >> 64) as u64, self.len - 64);
+        }
+    }
+}
+
 /// Maps a real range onto `bits`-bit codes with a fixed step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AxisQuantizer {
@@ -120,16 +161,20 @@ impl PositionProfile {
         self.axes.iter().map(AxisQuantizer::bits).sum()
     }
 
+    /// Encodes `position`, or returns an error if any axis is out of range
+    /// (the caller then uses a coarser profile or full precision).
+    pub fn code(&self, position: [f32; 3]) -> Result<FieldCode, QuantizeError> {
+        let mut code = FieldCode::default();
+        for (axis, value) in self.axes.iter().zip(position) {
+            code.push(axis.quantize(f64::from(value))?, axis.bits);
+        }
+        Ok(code)
+    }
+
     /// Writes `position`, or writes nothing and returns an error if any axis
-    /// is out of range (the caller then uses a coarser profile or full precision).
+    /// is out of range.
     pub fn write(&self, writer: &mut BitWriter, position: [f32; 3]) -> Result<(), QuantizeError> {
-        let mut codes = [0u64; 3];
-        for ((code, axis), value) in codes.iter_mut().zip(&self.axes).zip(position) {
-            *code = axis.quantize(f64::from(value))?;
-        }
-        for (code, axis) in codes.into_iter().zip(&self.axes) {
-            writer.write_bits(code, axis.bits);
-        }
+        self.code(position)?.write(writer);
         Ok(())
     }
 
@@ -161,8 +206,8 @@ impl VelocityCodec {
         Self::new(AxisQuantizer::new(-102.4, 0.05, 12))
     }
 
-    /// Writes a 1-bit escape flag, then either quantized components or raw `f32`s.
-    pub fn write(&self, writer: &mut BitWriter, velocity: [f32; 3]) -> Result<(), QuantizeError> {
+    /// Encodes a 1-bit escape flag, then either quantized components or raw `f32`s.
+    pub fn code(&self, velocity: [f32; 3]) -> Result<FieldCode, QuantizeError> {
         if velocity.iter().any(|component| !component.is_finite()) {
             return Err(QuantizeError::NonFinite);
         }
@@ -177,16 +222,23 @@ impl VelocityCodec {
                 }
             }
         }
-        writer.write_bool(!fits);
+        let mut code = FieldCode::default();
+        code.push(u64::from(!fits), 1);
         if fits {
-            for code in codes {
-                writer.write_bits(code, self.axis.bits);
+            for value in codes {
+                code.push(value, self.axis.bits);
             }
         } else {
             for value in velocity {
-                writer.write_f32(value);
+                code.push(u64::from(value.to_bits()), 32);
             }
         }
+        Ok(code)
+    }
+
+    /// Writes a 1-bit escape flag, then either quantized components or raw `f32`s.
+    pub fn write(&self, writer: &mut BitWriter, velocity: [f32; 3]) -> Result<(), QuantizeError> {
+        self.code(velocity)?.write(writer);
         Ok(())
     }
 
@@ -247,6 +299,12 @@ impl QuatCodec {
     /// Writes a rotation given as `[x, y, z, w]`. The input need not be
     /// normalized but must not be zero-length.
     pub fn write(&self, writer: &mut BitWriter, rotation: [f32; 4]) -> Result<(), QuantizeError> {
+        self.code(rotation)?.write(writer);
+        Ok(())
+    }
+
+    /// Encodes a rotation given as `[x, y, z, w]`.
+    pub fn code(&self, rotation: [f32; 4]) -> Result<FieldCode, QuantizeError> {
         if rotation.iter().any(|component| !component.is_finite()) {
             return Err(QuantizeError::NonFinite);
         }
@@ -264,16 +322,17 @@ impl QuatCodec {
         // q and -q are the same rotation; make the dropped component positive.
         let sign = if normalized[largest] < 0.0 { -1.0 } else { 1.0 };
 
-        writer.write_bits(largest as u64, 2);
+        let mut code = FieldCode::default();
+        code.push(largest as u64, 2);
         for (i, component) in normalized.iter().enumerate() {
             if i == largest {
                 continue;
             }
             let value = (component * sign).clamp(-QUAT_RANGE, QUAT_RANGE);
-            let code = ((value + QUAT_RANGE) / (2.0 * QUAT_RANGE) * self.max_code()).round();
-            writer.write_bits(code as u64, self.bits);
+            let quantized = ((value + QUAT_RANGE) / (2.0 * QUAT_RANGE) * self.max_code()).round();
+            code.push(quantized as u64, self.bits);
         }
-        Ok(())
+        Ok(code)
     }
 
     /// Reads a rotation as a normalized `[x, y, z, w]`.
@@ -408,6 +467,48 @@ mod tests {
             codec.read(&mut BitReader::new(&bytes)),
             Err(DecodeError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn field_codes_match_direct_writes() {
+        let position = PositionProfile::new([AxisQuantizer::new(-8192.0, 1.0 / 256.0, 22); 3]);
+        let velocity = VelocityCodec::default_profile();
+        let rotation = QuatCodec::new(10);
+        let mut rng = TestRng(7);
+        for _ in 0..2_000 {
+            let p = [
+                rng.signed_unit() * 8000.0,
+                rng.signed_unit() * 8000.0,
+                rng.signed_unit(),
+            ];
+            let v = [rng.signed_unit() * 300.0, rng.signed_unit() * 20.0, 0.5];
+            let q = [
+                rng.signed_unit(),
+                rng.signed_unit(),
+                rng.signed_unit(),
+                rng.signed_unit(),
+            ];
+
+            let mut direct = BitWriter::new();
+            direct.write_bits(0b101, 3);
+            position.write(&mut direct, p).unwrap();
+            velocity.write(&mut direct, v).unwrap();
+            rotation.write(&mut direct, q).unwrap();
+
+            let mut coded = BitWriter::new();
+            coded.write_bits(0b101, 3);
+            let codes = [
+                position.code(p).unwrap(),
+                velocity.code(v).unwrap(),
+                rotation.code(q).unwrap(),
+            ];
+            for code in codes {
+                code.write(&mut coded);
+            }
+            assert_eq!(codes[0].len(), position.bits());
+            assert_eq!(direct.bit_len(), coded.bit_len());
+            assert_eq!(direct.finish(), coded.finish());
+        }
     }
 
     fn angle_between(a: [f32; 4], b: [f32; 4]) -> f32 {

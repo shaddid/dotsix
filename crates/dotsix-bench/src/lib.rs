@@ -58,6 +58,9 @@ pub struct Outcome {
     pub bots: Vec<Bot>,
     /// Bot counters, summed.
     pub bot_stats: BotStats,
+    /// Time bot threads spent working rather than sleeping, summed: the
+    /// load the bots put on the machine the server shares.
+    pub bot_busy: Duration,
 }
 
 fn random_motion(rng: &mut Rng, center: [f32; 2], half_extent: f32) -> MotionState {
@@ -145,7 +148,9 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
                 .spawn(move || {
                     let mut moving = true;
                     let mut deadline = Instant::now();
+                    let mut busy = Duration::ZERO;
                     loop {
+                        let work_start = Instant::now();
                         let stopped = phase.load(Ordering::Acquire) == STOPPED;
                         while let Ok(datagram) = receiver.try_recv() {
                             let bot = &mut bots[datagram.conn.0 as usize / threads];
@@ -180,13 +185,14 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
                         }
                         deadline += interval;
                         let now = Instant::now();
+                        busy += now - work_start;
                         if deadline > now {
                             thread::sleep(deadline - now);
                         } else {
                             deadline = now;
                         }
                     }
-                    bots
+                    (bots, busy)
                 })
                 .expect("bot thread starts"),
         );
@@ -201,8 +207,10 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
     phase.store(STOPPED, Ordering::Release);
 
     let mut slots: Vec<Option<Bot>> = (0..scenario.clients).map(|_| None).collect();
+    let mut bot_busy = Duration::ZERO;
     for (thread_index, handle) in handles.into_iter().enumerate() {
-        let bots = handle.join().expect("bot thread panicked");
+        let (bots, busy) = handle.join().expect("bot thread panicked");
+        bot_busy += busy;
         for (local, bot) in bots.into_iter().enumerate() {
             slots[local * threads + thread_index] = Some(bot);
         }
@@ -219,6 +227,7 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
         report,
         bots,
         bot_stats,
+        bot_busy,
     })
 }
 
