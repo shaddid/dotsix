@@ -7,11 +7,10 @@ use std::time::Duration;
 
 use dotsix_protocol::ids::ConnectionId;
 use quinn::{Endpoint, Incoming};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
-use crate::config::{self, SERVER_NAME};
+use crate::config;
 use crate::link::{self, Link};
 use crate::{Channel, Counters, Error, Event, NetStats, Sink};
 
@@ -83,18 +82,10 @@ pub struct Server {
 }
 
 impl Server {
-    /// Generates a self-signed certificate for [`SERVER_NAME`], opens the
+    /// Generates a self-signed certificate for [`crate::SERVER_NAME`], opens the
     /// endpoints, and starts accepting. Events go to `sink`.
     pub fn listen(options: ServerOptions, sink: Sink) -> Result<Self, Error> {
-        config::install_crypto();
-        let key = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
-        let certificate = key.cert.der().to_vec();
-        let mut tls = quinn::ServerConfig::with_single_cert(
-            vec![CertificateDer::from(certificate.clone())],
-            PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
-        )?;
-        tls.transport_config(config::transport());
-
+        let (tls, certificate) = config::server_config()?;
         let runtime = config::runtime(options.threads, "dotsix-net")?;
         let shared = Arc::new(Shared {
             links: RwLock::new(vec![None; options.capacity]),

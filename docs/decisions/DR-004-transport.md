@@ -78,3 +78,22 @@ msquic was not measured. It is the same protocol class through a C library, so i
 **Next gate.** Run quinn on separate client machines in the F2 scale track. Measure the `quinn-proto` driver against the async layer, and Windows hosting with an external load generator.
 
 **Follow-up (2026-12-06).** Bots now run over quinn in separate processes (section 19.2). With the pipeline at 2,048 players, the transport and its hand-off cost 26–36 µs per player per tick, against 10–16 µs for the pipeline phases, so the `quinn-proto` driver is the priority. That run also found Windows power throttling of background processes, which the server must opt out of (section 19.2).
+
+**Follow-up (2026-12-06): the `quinn-proto` driver.** The server side now drives `quinn-proto` directly (`dotsix_net::driver`). Each pipeline I/O thread owns one endpoint: one UDP socket through `quinn-udp` (batched receives and sends where the platform has them), its connections, and their timers, waited on with `mio` together with a waker the pipeline uses when it has messages. There is no async runtime, no bridge thread, and no channel hop between the encoder and the connection. Connection `c` must arrive on endpoint `c % endpoints`. The wire format is unchanged, so the async client still serves the bots. The pipeline takes either transport (`pipeline::Transport`); the async server stays behind `distributed --driver async` for comparison.
+
+Paired runs, same build, same machine (i7-12700K, bots in 4 local processes), 20-second windows. Server CPU per player per tick excluding scripts, against the 50 µs budget. Every run had every bot connected and consistent, no overruns or skipped views, and all 9 checks passing:
+
+| Platform | Players | Workload | Async quinn | `quinn-proto` driver | Change | Server cores (async → driver) |
+|---|---:|---|---:|---:|---:|---|
+| Linux (Docker, WSL2) | 2,048 | Dispersed | 35.9 µs | 27.1 µs | −25% | 2.20 → 1.66 |
+| Linux (Docker, WSL2) | 2,048 | Hot spot | 37.0 µs | 30.8 µs | −17% | 2.27 → 1.89 |
+| Linux (Docker, WSL2) | 4,096 | Dispersed | 39.2 µs | 24.9 µs | −36% | 4.80 → 3.05 |
+| Linux (Docker, WSL2) | 4,096 | Hot spot | 38.8 µs | 26.8 µs | −31% | 4.74 → 3.28 |
+| Windows 11 | 2,048 | Dispersed | 46.0 µs | 36.0 µs | −22% | 2.82 → 2.21 |
+| Windows 11 | 2,048 | Hot spot | 44.8 µs | 39.2 µs | −13% | 2.74 → 2.40 |
+| Windows 11 | 4,096 | Dispersed | 43.9 µs | 36.4 µs | −17% | 5.32 → 4.42 |
+| Windows 11 | 4,096 | Hot spot | 45.2 µs | 36.7 µs | −19% | 5.49 → 4.45 |
+
+The transport's share outside the pipeline phases fell from 23–34 µs to 8–13 µs. The pipeline's own phase 7 now includes the transport's send work, so the phase timings rise while the process total falls. On Linux the join wave also got faster (0.24 s against 1.2–2.0 s at 2,048). Absolute numbers vary by a few µs between sessions on this machine, so compare within a row.
+
+What this settles: the fallback condition above (transport CPU not fitting the budget at 2× design load) did not occur. 4,096 players fit with 13–25 µs of headroom per player per tick. Windows remains about 10 µs costlier than Linux, mostly in the socket calls (no GSO or `recvmmsg`). Next: measure with bots on separate machines, and add the driver's client side if load generation becomes the bottleneck.

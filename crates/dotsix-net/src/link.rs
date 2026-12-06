@@ -10,10 +10,10 @@ use tokio::sync::mpsc;
 use crate::config::MAX_FRAME;
 use crate::{Channel, Counters, Event, Sink};
 
-const HEADER: usize = 5;
-const TAG_LIFECYCLE: u8 = 0;
-const TAG_CONTROL: u8 = 1;
-const TAG_HELLO: u8 = 2;
+pub(crate) const HEADER: usize = 5;
+pub(crate) const TAG_LIFECYCLE: u8 = 0;
+pub(crate) const TAG_CONTROL: u8 = 1;
+pub(crate) const TAG_HELLO: u8 = 2;
 
 /// Sends on one connection. Cheap to clone; usable from any thread.
 #[derive(Clone)]

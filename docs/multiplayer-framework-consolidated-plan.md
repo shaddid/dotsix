@@ -941,7 +941,7 @@ Measured at 2,048 bots, 20-second windows, with the bots on the same i7-12700K. 
 
 Two findings:
 
-- **The transport is now most of the server's CPU,** 60–75% of it, and the hot spot sits within 6% of the 50 µs budget. The pipeline phases themselves stayed at 10–16 µs. Driving `quinn-proto` directly on the I/O threads (DR-004) is the next scale step. It removes the async hand-offs and the per-message copy and channel hop between the pipeline and the connection.
+- **The transport is now most of the server's CPU,** 60–75% of it, and the hot spot sits within 6% of the 50 µs budget. The pipeline phases themselves stayed at 10–16 µs. Driving `quinn-proto` directly on the I/O threads (DR-004) is the next scale step. It removes the async hand-offs and the per-message copy and channel hop between the pipeline and the connection. *Done:* the server now runs a `quinn-proto` driver on each I/O thread. In paired runs it cut server CPU per player per tick by 13–36%, to 25–31 µs on Linux and 36–39 µs on Windows at 2,048 and 4,096 players, every run consistent and within budget ([DR-004](decisions/DR-004-transport.md) follow-up).
 - **Windows throttles background processes.** Started as a child process without a console, the server got about 1.4 cores. It then skipped 40% of its views and failed consistency, while the same binary started from a shell kept up. Windows 11's power throttling (EcoQoS) caused it. The harness processes now opt out at startup, and the dedicated server must do the same: community hosts start servers from launchers, panels, and service managers.
 
 Gaps, in order of closure:

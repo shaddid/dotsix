@@ -13,6 +13,7 @@ dotsix-bots = { path = "../dotsix-bots" }
 dotsix-net = { path = "../dotsix-net" }
 dotsix-protocol = { path = "../dotsix-protocol" }
 dotsix-server = { path = "../dotsix-server" }
+mio = "1.2.5"
 
 # Not `workspace = true`: the benchmark binary's counting allocator is the one
 # module allowed to use `unsafe` (DR-001), so this crate denies `unsafe`

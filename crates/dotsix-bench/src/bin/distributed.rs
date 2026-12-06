@@ -11,6 +11,7 @@
 //!   --join-timeout S     how long to wait for every bot (default 120)
 //!   --max-handshakes H   handshakes admitted at once (default 128)
 //!   --cert PATH          where to write the certificate (default: temp dir)
+//!   --driver D           proto (quinn-proto on the I/O threads, default) or async
 //!   --check              exit with status 1 if a budget fails or a bot is missing
 //!   --summary PATH       append the Markdown report to PATH
 //!
@@ -27,11 +28,12 @@
 //! 0.0.0.0) and the certificate file. Bot ids `first..first + count` must
 //! together cover `0..clients` exactly once.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -41,10 +43,11 @@ use dotsix_bench::budget::Measures;
 use dotsix_bench::remote::{Control, Welcome};
 use dotsix_bench::{Outcome, Scenario, bot_seed, counting, population, report, wait_ticks};
 use dotsix_bots::{Bot, BotStats, Snapshot};
+use dotsix_net::driver::{Controller, Driver, Drivers, Status};
 use dotsix_net::{Channel, Client, ClientOptions, Event, Link, NetStats, Server, ServerOptions};
 use dotsix_protocol::ids::ConnectionId;
 use dotsix_server::metrics::Histogram;
-use dotsix_server::pipeline::{self, Datagram, Uplink};
+use dotsix_server::pipeline::{self, Datagram, IoDriver, Uplink};
 
 #[global_allocator]
 static ALLOCATOR: counting::Counting = counting::Counting;
@@ -129,6 +132,110 @@ fn print_net(side: &str, stats: &NetStats) {
     );
 }
 
+/// The quinn-proto driver as a pipeline I/O driver.
+struct ProtoIo(Driver);
+
+impl IoDriver for ProtoIo {
+    fn send(&mut self, conn: ConnectionId, channel: pipeline::Channel, bytes: &[u8]) {
+        self.0.send(conn, net_channel(channel), bytes);
+    }
+
+    fn flush(&mut self) {
+        self.0.flush();
+    }
+
+    fn wait(
+        &mut self,
+        timeout: Duration,
+        receive: &mut dyn FnMut(ConnectionId, pipeline::Channel, &[u8]),
+    ) {
+        self.0.wait(timeout, &mut |conn, channel, bytes| {
+            receive(conn, pipeline_channel(channel), bytes);
+        });
+    }
+
+    fn waker(&self) -> pipeline::Waker {
+        let waker = self.0.waker();
+        Arc::new(move || {
+            let _ = waker.wake();
+        })
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+/// Drives `drivers` on their own threads until `stop` is set, counting any
+/// lifecycle or state message as arriving early (before the pipeline runs).
+fn drive_in_background(
+    drivers: Vec<Driver>,
+    stop: &Arc<AtomicBool>,
+    early: &Arc<AtomicU64>,
+) -> Vec<(Arc<mio::Waker>, thread::JoinHandle<Driver>)> {
+    drivers
+        .into_iter()
+        .map(|mut driver| {
+            let waker = driver.waker();
+            let stop = Arc::clone(stop);
+            let early = Arc::clone(early);
+            let handle = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    driver.wait(Duration::from_millis(5), &mut |_, _, _| {
+                        early.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+                driver
+            });
+            (waker, handle)
+        })
+        .collect()
+}
+
+fn stop_background(
+    running: Vec<(Arc<mio::Waker>, thread::JoinHandle<Driver>)>,
+    stop: &AtomicBool,
+) -> Vec<Driver> {
+    stop.store(true, Ordering::Release);
+    running
+        .into_iter()
+        .map(|(waker, handle)| {
+            let _ = waker.wake();
+            handle.join().expect("driver thread panicked")
+        })
+        .collect()
+}
+
+/// The server's transport: quinn's async server with bridge threads, or
+/// quinn-proto drivers on the pipeline's I/O threads.
+enum Net {
+    Async {
+        server: Server,
+    },
+    Proto {
+        running: Vec<(Arc<mio::Waker>, thread::JoinHandle<Driver>)>,
+        stop: Arc<AtomicBool>,
+        controller: Controller,
+        status: Status,
+    },
+}
+
+impl Net {
+    fn connected(&self) -> usize {
+        match self {
+            Self::Async { server, .. } => server.connected(),
+            Self::Proto { status, .. } => status.connected(),
+        }
+    }
+
+    fn broadcast(&self, bytes: &[u8]) {
+        match self {
+            Self::Async { server, .. } => server.sender().broadcast(bytes),
+            Self::Proto { controller, .. } => controller.broadcast(bytes),
+        }
+    }
+}
+
 fn server(args: &Args) -> Result<bool, Error> {
     let clients: usize = args.required("--clients")?;
     let seconds: u64 = args.get("--seconds", 20)?;
@@ -140,6 +247,11 @@ fn server(args: &Args) -> Result<bool, Error> {
     let endpoints: usize = args.get("--endpoints", 4)?;
     let bind: SocketAddr = args.get("--bind", "0.0.0.0:47100".parse()?)?;
     let join_timeout = Duration::from_secs(args.get("--join-timeout", 120)?);
+    let proto = match args.text("--driver").unwrap_or("proto") {
+        "proto" => true,
+        "async" => false,
+        other => return Err(format!("unknown --driver {other}: use proto or async").into()),
+    };
 
     let mut scenario = Scenario::fixed_density(clients, hotspot, seconds, threads);
     scenario.server.alloc_counter = Some(counting::count);
@@ -162,7 +274,7 @@ fn server(args: &Args) -> Result<bool, Error> {
     let uplink: Arc<OnceLock<Uplink>> = Arc::new(OnceLock::new());
     let early = Arc::new(AtomicU64::new(0));
     let (control_tx, control_rx) = mpsc::channel::<(ConnectionId, Vec<u8>)>();
-    let sink = {
+    let sink: dotsix_net::Sink = {
         let uplink = Arc::clone(&uplink);
         let early = Arc::clone(&early);
         Arc::new(move |event| {
@@ -182,8 +294,8 @@ fn server(args: &Args) -> Result<bool, Error> {
                 early.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            // Blocks only while the I/O thread's queue is full (DR-003
-            // backpressure); the transport worker waits with it.
+            // Async server only. Blocks only while the I/O thread's queue is
+            // full (DR-003 backpressure); the transport worker waits with it.
             uplink.send(Datagram {
                 conn,
                 channel: pipeline_channel(channel),
@@ -191,24 +303,49 @@ fn server(args: &Args) -> Result<bool, Error> {
             });
         })
     };
-    let net = Server::listen(
-        ServerOptions {
-            bind,
-            endpoints,
-            threads: endpoints,
-            capacity: clients,
-            max_handshakes: args.get("--max-handshakes", 128)?,
-            welcome: Control::Welcome(welcome).to_bytes(),
-        },
-        sink,
-    )?;
+    let options = ServerOptions {
+        bind,
+        endpoints,
+        threads: endpoints,
+        capacity: clients,
+        max_handshakes: args.get("--max-handshakes", 128)?,
+        welcome: Control::Welcome(welcome).to_bytes(),
+    };
+    let (mut net, addresses, certificate, receive_buffer) = if proto {
+        let bound = Drivers::bind(options, sink)?;
+        let status = bound.status();
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = drive_in_background(bound.drivers, &stop, &early);
+        (
+            Net::Proto {
+                running,
+                stop,
+                controller: bound.controller,
+                status,
+            },
+            bound.addresses,
+            bound.certificate,
+            bound.receive_buffer,
+        )
+    } else {
+        let server = Server::listen(options, sink)?;
+        let addresses = server.addresses().to_vec();
+        let certificate = server.certificate().to_vec();
+        let receive_buffer = server.receive_buffer();
+        (
+            Net::Async { server },
+            addresses,
+            certificate,
+            receive_buffer,
+        )
+    };
     let cert_path = match args.text("--cert") {
         Some(path) => path.into(),
         None => std::env::temp_dir().join(format!("dotsix-cert-{}.der", std::process::id())),
     };
-    std::fs::write(&cert_path, net.certificate())?;
-    let addresses: Vec<String> = net.addresses().iter().map(ToString::to_string).collect();
-    println!("LISTENING {}", addresses.join(","));
+    std::fs::write(&cert_path, &certificate)?;
+    let listed: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+    println!("LISTENING {}", listed.join(","));
     println!("CERT {}", cert_path.display());
     std::io::stdout().flush()?;
 
@@ -227,47 +364,74 @@ fn server(args: &Args) -> Result<bool, Error> {
         join.as_secs_f64()
     );
 
-    // Pipeline downlinks drain into the transport on bridge threads.
-    let mut downlinks = Vec::new();
     let mut bridges = Vec::new();
-    for index in 0..scenario.server.io_threads.max(1) {
-        let (tx, rx) = mpsc::channel::<Datagram>();
-        downlinks.push(tx);
-        let sender = net.sender();
-        bridges.push(
-            thread::Builder::new()
-                .name(format!("dotsix-bridge-{index}"))
-                .spawn(move || {
-                    let mut refused = 0u64;
-                    for datagram in rx {
-                        if !sender.send(
-                            datagram.conn,
-                            net_channel(datagram.channel),
-                            datagram.bytes,
-                        ) {
-                            refused += 1;
-                        }
-                    }
-                    refused
-                })?,
-        );
-    }
+    let transport = match &mut net {
+        Net::Async { server, .. } => {
+            // Pipeline downlinks drain into the transport on bridge threads.
+            let mut downlinks = Vec::new();
+            for index in 0..scenario.server.io_threads.max(1) {
+                let (tx, rx) = mpsc::channel::<Datagram>();
+                downlinks.push(tx);
+                let sender = server.sender();
+                bridges.push(
+                    thread::Builder::new()
+                        .name(format!("dotsix-bridge-{index}"))
+                        .spawn(move || {
+                            let mut refused = 0u64;
+                            for datagram in rx {
+                                if !sender.send(
+                                    datagram.conn,
+                                    net_channel(datagram.channel),
+                                    datagram.bytes,
+                                ) {
+                                    refused += 1;
+                                }
+                            }
+                            refused
+                        })?,
+                );
+            }
+            pipeline::Transport::Channels(downlinks)
+        }
+        Net::Proto { running, stop, .. } => {
+            let drivers = stop_background(std::mem::take(running), stop);
+            pipeline::Transport::Drivers(
+                drivers
+                    .into_iter()
+                    .map(|driver| Box::new(ProtoIo(driver)) as Box<dyn IoDriver>)
+                    .collect(),
+            )
+        }
+    };
     let cpu_start = cpu_time::ProcessTime::now();
-    let handle = pipeline::start(scenario.server, population(&scenario), downlinks)?;
+    let handle = pipeline::start(scenario.server, population(&scenario), transport)?;
     let _ = uplink.set(handle.uplink());
     wait_ticks(&handle, scenario.run_ticks);
-    net.sender().broadcast(&Control::Settle.to_bytes());
+    net.broadcast(&Control::Settle.to_bytes());
     handle.set_scripts_active(false);
     wait_ticks(&handle, scenario.settle_ticks);
-    let server_report = handle.shutdown();
+    let (server_report, io_drivers) = handle.shutdown_with_drivers();
     let process_cpu = cpu_start.elapsed();
     let refused_downlink: u64 = bridges
         .into_iter()
         .map(|bridge| bridge.join().unwrap_or(0))
         .sum();
+    if let Net::Proto { running, stop, .. } = &mut net {
+        // Keep the connections served while bots answer End.
+        stop.store(false, Ordering::Release);
+        let drivers = io_drivers
+            .into_iter()
+            .map(|driver| match driver.into_any().downcast::<ProtoIo>() {
+                Ok(proto) => proto.0,
+                Err(_) => unreachable!("the pipeline returns the drivers it was given"),
+            })
+            .collect();
+        // Bots keep sending state until they see End; those are not early.
+        *running = drive_in_background(drivers, stop, &Arc::new(AtomicU64::new(0)));
+    }
 
     // Every lifecycle message is queued ahead of End on each stream.
-    net.sender().broadcast(&Control::End.to_bytes());
+    net.broadcast(&Control::End.to_bytes());
     let mut snapshots: Vec<Option<Snapshot>> = vec![None; clients];
     let mut received = 0;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -304,11 +468,19 @@ fn server(args: &Args) -> Result<bool, Error> {
     };
 
     let label = format!(
-        "{}, {clients} clients, distributed",
-        if hotspot { "hot spot" } else { "dispersed" }
+        "{}, {clients} clients, distributed ({})",
+        if hotspot { "hot spot" } else { "dispersed" },
+        if proto {
+            "quinn-proto driver"
+        } else {
+            "async quinn"
+        }
     );
     report::print(&label, &scenario, &outcome);
-    let (refused, failed) = net.refused();
+    let (refused, failed) = match &net {
+        Net::Async { server, .. } => server.refused(),
+        Net::Proto { status, .. } => (status.refused(), 0),
+    };
     println!(
         "  join: {connected} of {clients} connected in {:.2} s ({refused} refused ids, {failed} failed handshakes); {received} snapshots; {} messages before start, {refused_downlink} downlink messages refused",
         join.as_secs_f64(),
@@ -319,26 +491,45 @@ fn server(args: &Args) -> Result<bool, Error> {
     let ticks = outcome.report.writer.ticks.max(1) as f64;
     let framework_us = measures.cpu_us;
     // Section 10.1 budgets framework CPU across all phases, excluding
-    // scripts. With a real transport, phases 1 and 7 include quinn and the
-    // bridges, so the check uses the whole process less the script worker.
+    // scripts. With a real transport, phases 1 and 7 include quinn (and the
+    // bridges, with the async server), so the check uses the whole process
+    // less the script worker.
     let script_us = outcome.report.script.run.sum() as f64;
     measures.cpu_us =
         (process_cpu.as_secs_f64() * 1e6 - script_us).max(0.0) / ticks / clients.max(1) as f64;
     println!(
-        "  server process: {:.2} cores over the run; {:.1} µs per player per tick excluding scripts, checked against the budget (pipeline phases alone {framework_us:.1}, so quinn and the bridges {:.1})",
+        "  server process: {:.2} cores over the run; {:.1} µs per player per tick excluding scripts, checked against the budget (pipeline phases alone {framework_us:.1}, so the rest of the transport {:.1})",
         process_cpu.as_secs_f64() / elapsed,
         measures.cpu_us,
         measures.cpu_us - framework_us
     );
-    if net.receive_buffer() < dotsix_net::SOCKET_BUFFER {
+    if receive_buffer < dotsix_net::SOCKET_BUFFER {
         println!(
             "  warning: socket receive buffers are {} KiB, not {} KiB; raise net.core.rmem_max on Linux",
-            net.receive_buffer() / 1024,
+            receive_buffer / 1024,
             dotsix_net::SOCKET_BUFFER / 1024
         );
     }
     let budget_failed = report::finish(&[measures], args.text("--summary"));
-    let stats = net.close(Duration::from_secs(5));
+    let stats = match net {
+        Net::Async { server, .. } => server.close(Duration::from_secs(5)),
+        Net::Proto {
+            running,
+            stop,
+            status,
+            ..
+        } => {
+            let drivers = stop_background(running, &stop);
+            let closers: Vec<_> = drivers
+                .into_iter()
+                .map(|mut driver| thread::spawn(move || driver.close(Duration::from_secs(5))))
+                .collect();
+            for closer in closers {
+                let _ = closer.join();
+            }
+            status.stats()
+        }
+    };
     print_net("server", &stats);
     let _ = std::fs::remove_file(&cert_path);
     Ok(budget_failed || connected < clients || received < clients)
