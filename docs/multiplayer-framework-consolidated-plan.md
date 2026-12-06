@@ -104,7 +104,7 @@ These are design inputs. GTA VI-specific parameters still come from measurement.
 | Entity identity | Session-scoped, non-reused 64-bit entity numbers on the server; compact per-connection ghost indices on the wire (section 6.1); local handles and durable database IDs are separate. |
 | Gameplay population | Shared simulation for collidable or gameplay-relevant population, with density budgets that shrink where players are dense. Local-only content must be cosmetic. |
 | Resource runtime | **Decided: Lua, using the Luau dialect, for all gameplay scripts on server and client.** One sandboxed, interruptible VM per resource. TypeScript/HTML/CSS for browser UI and tooling. See [DR-002](#dr-002-gameplay-scripting-language) and section 14.1. |
-| Transport | Benchmark an established secure transport implementation; do not make a new crypto/reliability stack a prerequisite. Batched, multi-threaded socket I/O is required (section 9.6). Proposed: quinn (QUIC with unreliable datagrams); see [DR-004](#dr-004-transport). |
+| Transport | Benchmark an established secure transport implementation; do not make a new crypto/reliability stack a prerequisite. Batched, multi-threaded socket I/O is required (section 9.6). Decided: quinn (QUIC with unreliable datagrams); see [DR-004](#dr-004-transport). |
 | Bandwidth | Efficiency is a release criterion: send-on-divergence, compact IDs, distance-scaled precision, and measured per-component byte accounting (section 9.5). |
 | Content delivery | HTTPS/content service with hash-addressed caching; bulk assets do not share the gameplay reliability queue. |
 | Persistence | Transactional durable state with idempotent commands and recoverable publication of results; batched write-behind for non-critical state. Embedded database by default, external database for large servers. |
@@ -401,7 +401,7 @@ Rules:
 
 ### 9.1 Transport selection and channels
 
-Benchmark established secure transports against the channel requirements before choosing one. [DR-004](#dr-004-transport) records the benchmark and proposes quinn. QUIC with unreliable datagrams is one candidate class; [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) defines that extension alongside reliable streams (implementations to evaluate include msquic and quinn). A maintained game-oriented UDP transport is another candidate, such as Valve's [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets), which also supports relayed connections. Document licensing, platforms, congestion behavior, latency, and implementation cost in a decision record.
+Benchmark established secure transports against the channel requirements before choosing one. [DR-004](#dr-004-transport) records the benchmark and the decision: quinn. QUIC with unreliable datagrams is one candidate class; [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) defines that extension alongside reliable streams (implementations to evaluate include msquic and quinn). A maintained game-oriented UDP transport is another candidate, such as Valve's [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets), which also supports relayed connections. Document licensing, platforms, congestion behavior, latency, and implementation cost in a decision record.
 
 Scale adds selection criteria: CPU per packet at 50,000–100,000 packets per second per server, memory per connection at 2,000–4,000 connections, support for batched socket I/O (section 9.6), and compatibility with a relay network that hides server addresses (section 18.3).
 
@@ -1323,7 +1323,7 @@ These figures come from one machine, with loopback I/O and synthetic movement. T
 
 | Field | Value |
 |---|---|
-| Status | Proposed (2026-12-06): quinn, pending project decision |
+| Status | Accepted (project decision, 2026-12-06): quinn |
 | Date | 2026-12-06 |
 | Decides | The library under the section 9.1 channels: what carries unreliable state and reliable lifecycle traffic, how sessions are secured, and how the I/O threads drive it |
 | Validation gate | The `dotsix-transport-bench` results below; confirmed with real sockets in the F2 scale track once bots run on separate machines (section 19.2) |
@@ -1371,7 +1371,7 @@ What the numbers show:
   - quinn made about 12 times as many `futex` calls, the cost of `tokio` task hand-offs.
 - **Windows:** at 2,048 clients with the load generator on the same host, GameNetworkingSockets failed to join in time (70 s) and lost most traffic. quinn joined and delivered everything, but upstream latency built up to seconds. Below 1,024 clients quinn was clean apart from latency tails. A Windows server at design load is not validated for either library. Since community hosts often run Windows, this needs its own test on a separate load generator.
 
-**Decision (proposed).** Use quinn.
+**Decision.** Use quinn.
 
 1. **Security fits section 9.1.** QUIC with TLS 1.3 gives authenticated sessions, encryption, replay protection, address validation (Retry tokens and an anti-amplification limit), standard congestion control with pacing, and path MTU discovery, all from one maintained implementation. Getting authentication from GameNetworkingSockets means running its own certificate authority. Its relay network is Steam's.
 2. **It is Rust (DR-001).** No native toolchain is needed for the server, the bots, or the client networking core. Building GameNetworkingSockets on Windows took about 25 minutes through vcpkg: protobuf, abseil, and OpenSSL. Using it from Rust needs an `unsafe` boundary, and every client would ship it.

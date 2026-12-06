@@ -33,7 +33,7 @@ them.
 
 Planned next, in order (section 20.1):
 
-1. Distributed bots on quinn (DR-004, once accepted), with the server on its
+1. Distributed bots on quinn (DR-004), with the server on its
    own machine, and the 2,048-player nightly run on a reference-class
    self-hosted runner (section 19.2). Then drive `quinn-proto` directly
    on the I/O threads and measure Windows hosting with an external load
