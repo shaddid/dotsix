@@ -926,6 +926,14 @@ The server core can be load-tested long before the engine adapter is finished, a
 
 Bot results certify the server core, not gameplay fidelity. Capacity claims still require the real-client ladder in section 10.3.
 
+**Status (2026-12-06).** Budgets as tests run nightly (`.github/workflows/scale.yml`). The `skeleton` benchmark measures each run and compares it with section 10.1. It fails the build when serial share, CPU per player, memory per player, downstream, upstream, steady-state allocations, overruns, skipped views, or end-state consistency exceed their limits. It flags per-player CPU growing more than 1.5× across the fixed-density sweep. Memory is reported per structure, estimated from container capacities: per-client replication state, world, view buffers, encoding cache, and recycled buffers. It stood at about 165 KiB per player at 1,024 players, against the 1 MB budget.
+
+Gaps, in order of closure:
+
+- GitHub-hosted runners have 4 vCPUs, so the nightly sweep covers 256, 512 and 1,024 players with the bots in-process. Per-player budgets apply at any count. The 2,048-player run and the weekly 2× run need a reference-class self-hosted runner.
+- Distributed load generation waits for the transport decision (section 9.1). A real transport is what lets bots run on other machines, and building a provisional reliable channel first would be discarded work.
+- Workloads are still uniform movement. Hot spots run locally; convoys, join and leave waves, mass disconnects, and loss profiles come with the transport.
+
 ## 20. Implementation milestones and exit criteria
 
 | Gate | Deliverable | Exit evidence |

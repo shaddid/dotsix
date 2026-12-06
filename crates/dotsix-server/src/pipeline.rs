@@ -31,6 +31,7 @@ use dotsix_protocol::msg::{
 use dotsix_protocol::seq::SeqExtender;
 use rayon::prelude::*;
 
+use crate::memory::MemoryReport;
 use crate::metrics::Histogram;
 use crate::replication::{
     BindingSummary, ClientSlot, ClientStats, EncodeCache, Inbound, InlineAck, Outbound,
@@ -246,6 +247,10 @@ pub struct WriterMetrics {
     pub views: ViewPoolStats,
     /// Heap allocations during Apply and Seal, after `measure_from_tick`.
     pub allocations: u64,
+    /// Heap bytes of the world at shutdown.
+    pub world_bytes: usize,
+    /// Heap bytes of every view buffer at shutdown.
+    pub view_bytes: usize,
     /// Of `allocations`, those during Seal.
     pub seal_allocations: u64,
     /// Ticks after `measure_from_tick`.
@@ -274,6 +279,11 @@ pub struct StageMetrics {
     /// Heap allocations during phases 5 and 6, across the pool and the
     /// coordinator.
     pub allocations: u64,
+    /// Heap bytes of the encoding cache at shutdown.
+    pub cache_bytes: usize,
+    /// Heap bytes of recycled outbound buffers held by the coordinator at
+    /// shutdown.
+    pub spare_bytes: usize,
     /// Of `allocations`, those in per-client phase 5 work.
     pub relevance_allocations: u64,
     /// Of `allocations`, those in per-client phase 6 work.
@@ -289,6 +299,8 @@ pub struct IoMetrics {
     pub send: Histogram,
     /// Datagrams received.
     pub received: u64,
+    /// Payload bytes received.
+    pub received_bytes: u64,
     /// Datagrams sent.
     pub sent: u64,
     /// Datagrams that failed to decode.
@@ -332,6 +344,8 @@ pub struct ClientSummary {
     pub releasing: usize,
     /// Its counters.
     pub stats: ClientStats,
+    /// Heap bytes of its replication state.
+    pub heap_bytes: usize,
 }
 
 /// Everything the server measured, returned by [`ServerHandle::shutdown`].
@@ -347,6 +361,8 @@ pub struct ServerReport {
     pub script: ScriptMetrics,
     /// The last sealed view.
     pub final_view: Arc<TickView>,
+    /// Heap use per structure at shutdown.
+    pub memory: MemoryReport,
     /// Final per-client state.
     pub clients: Vec<ClientSummary>,
     /// Wall time the pipeline ran.
@@ -397,7 +413,20 @@ impl ServerHandle {
             .into_iter()
             .map(|handle| handle.join().expect("I/O thread panicked"))
             .collect();
+        let memory = MemoryReport {
+            clients: clients.iter().map(|client| client.heap_bytes).sum(),
+            largest_client: clients
+                .iter()
+                .map(|client| client.heap_bytes)
+                .max()
+                .unwrap_or(0),
+            world: writer.world_bytes,
+            views: writer.view_bytes,
+            encode_cache: stage.cache_bytes,
+            spare_buffers: stage.spare_bytes,
+        };
         ServerReport {
+            memory,
             writer,
             stage,
             io,
@@ -681,6 +710,8 @@ fn run_writer(
         }
     }
     metrics.views = pool.stats();
+    metrics.world_bytes = world.heap_bytes();
+    metrics.view_bytes = pool.heap_bytes();
     (metrics, last_view)
 }
 
@@ -801,8 +832,15 @@ fn run_stage(
             bindings: slot.bindings(),
             releasing: slot.releasing_count(),
             stats: slot.stats(),
+            heap_bytes: slot.heap_bytes(),
         })
         .collect();
+    metrics.cache_bytes = cache.heap_bytes();
+    metrics.spare_bytes = spare.iter().map(Outbound::heap_bytes).sum::<usize>()
+        + empty_batches
+            .iter()
+            .map(crate::memory::vec_bytes)
+            .sum::<usize>();
     (metrics, clients)
 }
 
@@ -876,6 +914,7 @@ fn run_io(
         match event {
             IoEvent::Datagram(datagram) => {
                 metrics.received += 1;
+                metrics.received_bytes += datagram.bytes.len() as u64;
                 let conn = datagram.conn;
                 match datagram.channel {
                     Channel::Lifecycle => match ClientLifecycle::from_bytes(&datagram.bytes, &wire)

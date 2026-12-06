@@ -28,13 +28,14 @@ them.
 | `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. Its tests run the full spawn/state/despawn lifecycle through the message codecs over faulty links. | Section 20.1, backlog items 5 and 8 |
 | `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool with a shared encoding cache, recycled buffers between threads, I/O and script threads, per-phase metrics. Loopback transport only. | Section 4.1; DR-003 |
 | `crates/dotsix-bots` | Headless protocol client: applies lifecycle and state, acknowledges, reports its own motion, and counts every protocol violation. | Section 19.2 |
-| `crates/dotsix-bench` | Loopback harness, end-to-end consistency test, and the `skeleton` benchmark that produced DR-003's results. | DR-003 |
+| `crates/dotsix-bench` | Loopback harness, end-to-end consistency test, and the `skeleton` benchmark that produced DR-003's results and checks the section 10.1 budgets nightly (`.github/workflows/scale.yml`). | DR-003; sections 10.1, 19.2 |
 
 Planned next, in order (section 20.1):
 
-1. Distributed bots and nightly budget checks in CI, on pinned cores or
-   homogeneous machines (section 19.2; DR-003 follow-up results).
-2. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
+1. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
+2. Distributed bots on the chosen transport, with the server on its own
+   machine, and the 2,048-player nightly run on a reference-class
+   self-hosted runner (section 19.2).
 3. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
 4. Luau script host (DR-002).
 
@@ -52,6 +53,9 @@ cargo fmt --all --check
 # Pipeline benchmark (DR-003): 256 to 2,048 clients plus a hot spot
 cargo run --release -p dotsix-bench --bin skeleton -- --seconds 10
 # Add --only 2048 for one size, --threads N to size the server for N cores
+
+# Scale-track budget check, as the nightly workflow runs it
+cargo run --release -p dotsix-bench --bin skeleton -- --seconds 20 --counts 256,512,1024 --no-hotspot --check
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`. CI runs the same three

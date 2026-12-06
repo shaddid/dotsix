@@ -8,6 +8,7 @@
 //! - [`pipeline`]: threads, queues, pacing, and the loopback transport
 //! - [`metrics`]: fixed-size histograms for per-phase timings
 
+pub mod memory;
 pub mod metrics;
 pub mod pipeline;
 pub mod replication;
