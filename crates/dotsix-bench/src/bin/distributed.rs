@@ -11,6 +11,8 @@
 //!   --join-timeout S     how long to wait for every bot (default 120)
 //!   --max-handshakes H   handshakes admitted at once (default 128)
 //!   --cert PATH          where to write the certificate (default: temp dir)
+//!   --fixed-map          keep the design map (4 × 4 km) at every count, so
+//!                        density rises with players
 //!   --driver D           proto (quinn-proto on the I/O threads, default) or async
 //!   --pace-ms MS         spread each tick's sends over MS milliseconds (proto
 //!                        driver; default 10, a third of a tick; 0 sends them
@@ -63,7 +65,7 @@ const USAGE: &str = "usage: distributed server|bots|run [options] (see the sourc
 struct Args(HashMap<String, Option<String>>);
 
 impl Args {
-    const FLAGS: [&'static str; 2] = ["--check", "--hotspot"];
+    const FLAGS: [&'static str; 3] = ["--check", "--hotspot", "--fixed-map"];
 
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, Error> {
         let mut map = HashMap::new();
@@ -256,7 +258,11 @@ fn server(args: &Args) -> Result<bool, Error> {
         other => return Err(format!("unknown --driver {other}: use proto or async").into()),
     };
 
+    let fixed_map = args.flag("--fixed-map");
     let mut scenario = Scenario::fixed_density(clients, hotspot, seconds, threads);
+    if fixed_map {
+        scenario = scenario.on_design_map();
+    }
     scenario.server.alloc_counter = Some(counting::count);
     let wire = scenario.server.replication.wire;
     let welcome = Welcome {
@@ -480,7 +486,11 @@ fn server(args: &Args) -> Result<bool, Error> {
 
     let label = format!(
         "{}, {clients} clients, distributed ({})",
-        if hotspot { "hot spot" } else { "dispersed" },
+        match (hotspot, fixed_map) {
+            (true, _) => "hot spot",
+            (false, true) => "design map",
+            (false, false) => "dispersed",
+        },
         if proto {
             "quinn-proto driver"
         } else {

@@ -960,6 +960,24 @@ Routed through a VPN tunnel instead, the same 1,024-player run lost about 10% of
 
 **With pacing and staggered bots (2026-12-06).** The bots now spread their sends too: each bot thread splits the tick into 8 phases, and each bot sends once per tick in its own phase, as real clients' send times are spread. Over the same internet path, 2,048 players: every bot's state reached the server (100.0%, against 87–90% before), bots received 99.8% of state messages (against 92–97%), and packet loss fell to 0.2–0.4%. Both runs were consistent, every budget passed, and server CPU was 25.7–26.5 µs per player per tick on 1.6 cores. Through the VPN tunnel, pacing cut the server-side tunnel drops at 1,024 players by 99% (8.1% loss to 0.2%, consistent). At 2,048, the tunnel on the bot machine (Windows) still lost 12–25% of the bots' packets, and the runs did not converge in the settle window; staggering did not change that, so its limit is the tunnel's packet rate, about 60,000 packets per second each way through software encryption. Large runs use a direct path.
 
+**Single-process ceiling (2026-12-06).** Measured in-process (bots in the same process, no sockets) on one i7-12700K (4 I/O and 10 compute threads), 10-second runs, in two series:
+
+| Players | Map | Serial share p99 | Framework CPU per player per tick | Entries per client per tick | Downstream per player | Result |
+|---:|---|---:|---:|---:|---:|---|
+| 4,096 | grows (fixed density) | 3.2% | 9.7 µs | 24 | 59 kbps | all pass |
+| 8,192 | grows | 6.4% | 10.4 µs | 24 | 54 kbps | all pass |
+| 16,384 | grows | 17.9% | 11.4 µs | 24 | 43 kbps | all pass (1 view skipped) |
+| 2,048 | design map, 4 × 4 km | 1.6% | 8.6 µs | 24 | 59 kbps | all pass |
+| 4,096 | design map | 2.1% | 11.4 µs | 42 | 100 kbps | all pass |
+| 8,192 | design map | 4.7% | 17.7 µs | 75 | 142 kbps | downstream over budget |
+| 16,384 | design map | 15.2% | 19.3 µs | 60 | 53 kbps | 22% of views skipped, not consistent |
+
+- **Spread out, one process goes past 16,384 players on this machine.** Per-player cost stays flat. The limit that approaches is the world writer: its serial share grows linearly and reaches the 25% budget at about 23,000 players. The parallel stage used about 60% of the tick at 16,384. Adding the transport measured at 2,048–4,096 players (8–14 µs per player per tick), 16,384 players would need about 12 cores, which a 16-core host has; that has not been run.
+- **On one map of fixed size, density binds first, not CPU.** Each player sees more of the others: at 8,192 players on the design map, downstream exceeds the 128 kbps budget at 17.7 µs of CPU. At 16,384, per-client encoding outgrows the tick. This is the crowd problem of section 8.4. Crowd level of detail and density admission address it; splitting the map into regions does not, since the players are still near each other.
+- **With real sockets, 8,192 players could not be measured on one machine.** The server and 8,192 bots together held the machine at 88–99% CPU, half of it kernel time on loopback UDP. The bots fell behind, and the server resent unacknowledged state. A real-socket run at that size needs a separate bot machine of about 10 cores and 600 Mbps.
+
+So regional multi-process simulation (section 17.3, F8) is not needed below about 16,000 spread-out players. What limits one map first is per-client density, and section 8.4 covers that.
+
 Gaps, in order of closure:
 
 - Bots on a separate machine have reached 2,048 players across the internet, from one connection (above). The 2,048-player nightly and weekly 2× runs still need the reference-class self-hosted runner. Until it is registered, the nightly sweep covers 1,024 players.
