@@ -283,7 +283,11 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
         downlinks.push(tx);
         receivers.push(rx);
     }
-    let server = pipeline::start(scenario.server, population(scenario), downlinks)?;
+    let server = pipeline::start(
+        scenario.server,
+        population(scenario),
+        pipeline::Transport::Channels(downlinks),
+    )?;
     let phase = Arc::new(AtomicU8::new(RUNNING));
     let wire = scenario.server.replication.wire;
     let dt = scenario.server.tick_interval.as_secs_f32();

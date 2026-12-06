@@ -1,12 +1,20 @@
 //! The distributed harness end to end: a server process and two bot
-//! processes over quinn on loopback, ending consistent (section 19.2).
+//! processes over quinn on loopback, ending consistent (section 19.2), with
+//! both server transports: the quinn-proto driver and the async server.
 
 use std::process::Command;
 
-#[test]
-fn bots_in_other_processes_converge_on_the_server_state() {
+fn converge(driver: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_distributed"))
-        .args(["run", "--clients", "48", "--seconds", "3"])
+        .args([
+            "run",
+            "--clients",
+            "48",
+            "--seconds",
+            "3",
+            "--driver",
+            driver,
+        ])
         .args([
             "--bot-processes",
             "2",
@@ -28,4 +36,14 @@ fn bots_in_other_processes_converge_on_the_server_state() {
     );
     assert_eq!(stdout.matches("snapshots sent").count(), 2, "{stdout}");
     assert!(!stdout.contains("protocol errors 1"), "{stdout}");
+}
+
+#[test]
+fn bots_converge_with_the_quinn_proto_driver() {
+    converge("proto");
+}
+
+#[test]
+fn bots_converge_with_the_async_server() {
+    converge("async");
 }

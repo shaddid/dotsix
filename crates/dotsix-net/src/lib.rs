@@ -18,6 +18,7 @@
 
 mod client;
 mod config;
+pub mod driver;
 mod link;
 mod server;
 
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dotsix_protocol::ids::ConnectionId;
 
 pub use client::{Client, ClientOptions, Connected};
-pub use config::{INITIAL_MTU, SOCKET_BUFFER, STATE_BUDGET};
+pub use config::{INITIAL_MTU, SERVER_NAME, SOCKET_BUFFER, STATE_BUDGET};
 pub use link::Link;
 pub use server::{Sender, Server, ServerOptions};
 

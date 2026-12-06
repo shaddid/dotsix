@@ -12,7 +12,10 @@ publish.workspace = true
 [dependencies]
 bytes = "1.12.2"
 dotsix-protocol = { path = "../dotsix-protocol" }
+mio = { version = "1.2.5", features = ["os-poll", "net"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs", "log"] }
+quinn-udp = { version = "0.5.16", default-features = false, features = ["log"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "crypto"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 socket2 = "0.6.5"

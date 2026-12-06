@@ -29,6 +29,20 @@ pub fn install_crypto() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// A fresh self-signed certificate for [`SERVER_NAME`] and the server
+/// configuration using it. Returns the certificate (DER) clients must trust.
+pub fn server_config() -> Result<(quinn::ServerConfig, Vec<u8>), crate::Error> {
+    install_crypto();
+    let key = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
+    let certificate = key.cert.der().to_vec();
+    let mut tls = quinn::ServerConfig::with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(certificate.clone())],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+    )?;
+    tls.transport_config(transport());
+    Ok((tls, certificate))
+}
+
 pub fn transport() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport

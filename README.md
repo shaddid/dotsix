@@ -28,16 +28,15 @@ them.
 | `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. Its tests run the full spawn/state/despawn lifecycle through the message codecs over faulty links. | Section 20.1, backlog items 5 and 8 |
 | `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool with a shared encoding cache, recycled buffers between threads, I/O and script threads, per-phase metrics. Transport-independent: datagrams enter and leave through channels, which the harnesses connect to in-process bots or to `dotsix-net`. | Section 4.1; DR-003 |
 | `crates/dotsix-bots` | Headless protocol client: applies lifecycle and state, acknowledges, reports its own motion, and counts every protocol violation. | Section 19.2 |
-| `crates/dotsix-net` | quinn transport for the section 9.1 channels: state in datagrams, lifecycle and control frames on one ordered stream, several server endpoints, paced admission. | Section 9.1; DR-004 |
+| `crates/dotsix-net` | quinn transport for the section 9.1 channels: state in datagrams, lifecycle and control frames on one ordered stream, several server endpoints, paced admission. The server side is a `quinn-proto` driver run on the pipeline's I/O threads (`driver`), with the async server kept for comparison; bots use the async client. | Section 9.1; DR-004 |
 | `crates/dotsix-bench` | Loopback harness, end-to-end consistency tests, the `skeleton` benchmark that produced DR-003's results, and the `distributed` harness: server and bots in separate processes or machines over `dotsix-net`. Both check the section 10.1 budgets nightly (`.github/workflows/scale.yml`). | DR-003; sections 10.1, 19.2 |
 | `crates/dotsix-transport-bench` | Transport benchmark: quinn vs GameNetworkingSockets (opt-in `gns` feature, native library via `tools/gns`), with server, clients, and a lossy relay as separate processes. | Section 9.1; DR-004 |
 
 Planned next, in order (section 20.1):
 
-1. Drive `quinn-proto` directly on the pipeline's I/O threads (DR-004):
-   the transport is now most of the server's CPU at 2,048 players
-   (section 19.2). Register the reference-class self-hosted runner for
-   the nightly 2,048-player run, and run bots from separate machines.
+1. Register the reference-class self-hosted runner for the nightly
+   2,048-player run, and run bots from separate machines (section 19.2).
+   The `quinn-proto` driver on the I/O threads is done (DR-004 follow-up).
 2. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
 3. Luau script host (DR-002).
 

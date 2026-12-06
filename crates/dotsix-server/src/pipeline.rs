@@ -7,18 +7,23 @@
 //! | Script worker | 4 Scripts ([`NpcWorkload`] until Luau arrives) |
 //! | Replication coordinator plus a `rayon` pool | 5 Relevance, 6 Encode |
 //!
-//! The pipeline does not own a transport: datagrams arrive through
-//! [`Uplink`] and leave through caller-supplied channels. The harnesses
-//! connect those to in-process bots, or to quinn through `dotsix-net`
-//! (DR-004). Handing a datagram to a downlink copies it, as a socket send
-//! would; those copies are counted apart from the server's own allocations.
+//! The pipeline does not own a transport. [`start`] takes one of two:
+//!
+//! - [`Transport::Channels`]: datagrams arrive through [`Uplink`] and leave
+//!   through caller-supplied channels, as in-process bots use. Handing a
+//!   datagram to a downlink copies it, as a socket send would; those copies
+//!   are counted apart from the server's own allocations.
+//! - [`Transport::Drivers`]: each I/O thread owns an [`IoDriver`] and sends
+//!   and receives on it directly, as DR-004 asks of a real transport: one
+//!   endpoint per I/O thread, no hand-off between threads.
 //!
 //! Buffers handed between threads come back through [`Recycler`]s once
 //! emptied, so a warmed-up pipeline does not allocate.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -60,6 +65,44 @@ pub struct Datagram {
     /// Encoded payload.
     pub bytes: Vec<u8>,
 }
+
+/// Wakes an I/O thread blocked in [`IoDriver::wait`]. Must be cheap and safe
+/// to call from any thread at any time.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// A transport endpoint owned by one I/O thread (DR-004). Connection `c` is
+/// always served by I/O thread `c % threads`, so a driver only ever sees its
+/// own connections.
+pub trait IoDriver: Send + 'static {
+    /// Queues a message for `conn`. Messages for unknown connections are
+    /// dropped.
+    fn send(&mut self, conn: ConnectionId, channel: Channel, bytes: &[u8]);
+    /// Transmits everything [`IoDriver::send`] queued.
+    fn flush(&mut self);
+    /// Does pending transport work and waits until a message arrives, the
+    /// waker is called, or `timeout` passes. Every message received is
+    /// passed to `receive`.
+    fn wait(&mut self, timeout: Duration, receive: &mut dyn FnMut(ConnectionId, Channel, &[u8]));
+    /// A waker for this driver's [`IoDriver::wait`].
+    fn waker(&self) -> Waker;
+    /// The driver as [`Any`], so the host can recover it after shutdown.
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+}
+
+/// How the pipeline reaches its clients.
+pub enum Transport {
+    /// Datagrams for connection `c` go to `channels[c % channels.len()]`;
+    /// datagrams from clients come in through [`ServerHandle::uplink`].
+    Channels(Vec<Sender<Datagram>>),
+    /// One driver per I/O thread, replacing `io_threads`.
+    Drivers(Vec<Box<dyn IoDriver>>),
+}
+
+/// What an I/O thread returns: its metrics and its driver, if it had one.
+type IoOutcome = (IoMetrics, Option<Box<dyn IoDriver>>);
+
+/// How long an I/O thread waits in its driver before checking for a new tick.
+const DRIVER_WAIT: Duration = Duration::from_millis(2);
 
 /// Pipeline parameters.
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +249,15 @@ enum IoEvent {
 #[derive(Clone)]
 pub struct Uplink {
     senders: Vec<SyncSender<IoEvent>>,
+    wakers: Vec<Option<Waker>>,
+}
+
+impl Uplink {
+    fn wake(&self, index: usize) {
+        if let Some(Some(wake)) = self.wakers.get(index) {
+            wake();
+        }
+    }
 }
 
 impl Uplink {
@@ -213,22 +265,24 @@ impl Uplink {
     /// thread's queue is full. Returns false after shutdown.
     pub fn send(&self, datagram: Datagram) -> bool {
         let index = datagram.conn.0 as usize % self.senders.len();
-        self.senders[index]
+        let sent = self.senders[index]
             .send(IoEvent::Datagram(datagram))
-            .is_ok()
+            .is_ok();
+        self.wake(index);
+        sent
     }
 
     /// Delivers a datagram without blocking. Gives it back if that thread's
     /// queue is full or the server has shut down.
     pub fn try_send(&self, datagram: Datagram) -> Result<(), Datagram> {
         let index = datagram.conn.0 as usize % self.senders.len();
-        self.senders[index]
-            .try_send(IoEvent::Datagram(datagram))
-            .map_err(|error| match error {
-                TrySendError::Full(IoEvent::Datagram(datagram))
-                | TrySendError::Disconnected(IoEvent::Datagram(datagram)) => datagram,
-                _ => unreachable!("only datagrams are sent here"),
-            })
+        let result = self.senders[index].try_send(IoEvent::Datagram(datagram));
+        self.wake(index);
+        result.map_err(|error| match error {
+            TrySendError::Full(IoEvent::Datagram(datagram))
+            | TrySendError::Disconnected(IoEvent::Datagram(datagram)) => datagram,
+            _ => unreachable!("only datagrams are sent here"),
+        })
     }
 }
 
@@ -326,10 +380,10 @@ pub struct IoMetrics {
     pub dropped_proposals: u64,
     /// Replication messages dropped because the coordinator queue was full.
     pub dropped_inbound: u64,
-    /// Heap allocations, excluding the loopback transport's.
+    /// Heap allocations, excluding the transport's.
     pub allocations: u64,
-    /// Heap allocations by the loopback transport: datagram copies and
-    /// channel blocks, which a socket send would not make.
+    /// Heap allocations by the transport: with channels, datagram copies and
+    /// channel blocks; with a driver, everything inside the driver.
     pub transport_allocations: u64,
 }
 
@@ -392,8 +446,9 @@ pub struct ServerHandle {
     writer: JoinHandle<(WriterMetrics, Arc<TickView>)>,
     stage: JoinHandle<(StageMetrics, Vec<ClientSummary>)>,
     script: JoinHandle<ScriptMetrics>,
-    io: Vec<JoinHandle<IoMetrics>>,
+    io: Vec<JoinHandle<IoOutcome>>,
     io_senders: Vec<SyncSender<IoEvent>>,
+    io_wakers: Vec<Option<Waker>>,
 }
 
 impl ServerHandle {
@@ -414,18 +469,29 @@ impl ServerHandle {
 
     /// Stops every thread and returns the measurements.
     pub fn shutdown(self) -> ServerReport {
+        self.shutdown_with_drivers().0
+    }
+
+    /// Stops every thread and returns the measurements and the I/O drivers,
+    /// still connected, so the host can finish with its clients.
+    pub fn shutdown_with_drivers(self) -> (ServerReport, Vec<Box<dyn IoDriver>>) {
         self.stop.store(true, Ordering::Release);
         let (writer, final_view) = self.writer.join().expect("world writer panicked");
         let (stage, clients) = self.stage.join().expect("replication coordinator panicked");
         let script = self.script.join().expect("script worker panicked");
-        for sender in &self.io_senders {
+        for (sender, wake) in self.io_senders.iter().zip(&self.io_wakers) {
             let _ = sender.send(IoEvent::Shutdown);
+            if let Some(wake) = wake {
+                wake();
+            }
         }
-        let io = self
-            .io
-            .into_iter()
-            .map(|handle| handle.join().expect("I/O thread panicked"))
-            .collect();
+        let mut io = Vec::new();
+        let mut drivers = Vec::new();
+        for handle in self.io {
+            let (metrics, driver) = handle.join().expect("I/O thread panicked");
+            io.push(metrics);
+            drivers.extend(driver);
+        }
         let memory = MemoryReport {
             clients: clients.iter().map(|client| client.heap_bytes).sum(),
             largest_client: clients
@@ -438,7 +504,7 @@ impl ServerHandle {
             encode_cache: stage.cache_bytes,
             spare_buffers: stage.spare_bytes,
         };
-        ServerReport {
+        let report = ServerReport {
             memory,
             writer,
             stage,
@@ -447,7 +513,8 @@ impl ServerHandle {
             final_view,
             clients,
             elapsed: self.started.elapsed(),
-        }
+        };
+        (report, drivers)
     }
 }
 
@@ -459,14 +526,31 @@ fn micros(duration: Duration) -> u64 {
     duration.as_micros() as u64
 }
 
-/// Starts the pipeline. Datagrams for connection `c` are delivered to
-/// `downlinks[c % downlinks.len()]`.
+/// Starts the pipeline on `transport`.
 pub fn start(
-    config: ServerConfig,
+    mut config: ServerConfig,
     population: Population,
-    downlinks: Vec<Sender<Datagram>>,
+    transport: Transport,
 ) -> Result<ServerHandle, StartError> {
-    assert!(!downlinks.is_empty(), "at least one downlink is required");
+    let (downlinks, mut drivers) = match transport {
+        Transport::Channels(channels) => {
+            assert!(!channels.is_empty(), "at least one downlink is required");
+            (channels, Vec::new())
+        }
+        Transport::Drivers(drivers) => {
+            assert!(!drivers.is_empty(), "at least one driver is required");
+            config.io_threads = drivers.len();
+            (Vec::new(), drivers.into_iter().map(Some).collect())
+        }
+    };
+    let io_wakers: Vec<Option<Waker>> = if drivers.is_empty() {
+        vec![None; config.io_threads.max(1)]
+    } else {
+        drivers
+            .iter()
+            .map(|driver| driver.as_ref().map(|driver| driver.waker()))
+            .collect()
+    };
     let mut world = World::new(config.world);
     world.begin_tick();
     let mut slots = Vec::with_capacity(population.players.len());
@@ -540,6 +624,7 @@ pub fn start(
 
     let stage = {
         let io_senders = io_senders.clone();
+        let io_wakers = io_wakers.clone();
         let tick = Arc::clone(&tick);
         let recyclers = recyclers.clone();
         spawn("dotsix-replication".into())
@@ -552,6 +637,7 @@ pub fn start(
                     &stage_view_rx,
                     &inbound_rx,
                     &io_senders,
+                    &io_wakers,
                     &recyclers,
                 )
             })
@@ -569,6 +655,7 @@ pub fn start(
     let downlinks = Arc::new(downlinks);
     let mut io = Vec::new();
     for (index, receiver) in io_receivers.into_iter().enumerate() {
+        let driver = drivers.get_mut(index).and_then(Option::take);
         let proposals = proposal_tx.clone();
         let inbound = inbound_tx.clone();
         let downlinks = Arc::clone(&downlinks);
@@ -577,9 +664,11 @@ pub fn start(
         io.push(
             spawn(format!("dotsix-io-{index}"))
                 .spawn(move || {
-                    run_io(
-                        config, &receiver, &proposals, &inbound, &downlinks, &tick, &recyclers,
-                    )
+                    let io = Io::new(config, &proposals, &inbound, &tick, &recyclers);
+                    match driver {
+                        Some(driver) => io.run_driver(&receiver, driver),
+                        None => (io.run_channels(&receiver, &downlinks), None),
+                    }
                 })
                 .map_err(thread_error)?,
         );
@@ -588,6 +677,7 @@ pub fn start(
     Ok(ServerHandle {
         uplink: Uplink {
             senders: io_senders.clone(),
+            wakers: io_wakers.clone(),
         },
         stop,
         scripts_active,
@@ -598,6 +688,7 @@ pub fn start(
         script,
         io,
         io_senders,
+        io_wakers,
     })
 }
 
@@ -737,6 +828,7 @@ fn run_stage(
     views: &Receiver<Arc<TickView>>,
     inbound: &Receiver<Vec<(ConnectionId, Inbound)>>,
     io: &[SyncSender<IoEvent>],
+    io_wakers: &[Option<Waker>],
     recyclers: &Recyclers,
 ) -> (StageMetrics, Vec<ClientSummary>) {
     let replication = config.replication;
@@ -815,13 +907,18 @@ fn run_stage(
             }
             batch.push(out);
         }
-        for (sender, batch) in io.iter().zip(&mut batches) {
-            if !batch.is_empty()
-                && sender
-                    .send(IoEvent::Outbound(std::mem::take(batch)))
-                    .is_err()
+        for ((sender, batch), wake) in io.iter().zip(&mut batches).zip(io_wakers) {
+            if batch.is_empty() {
+                continue;
+            }
+            if sender
+                .send(IoEvent::Outbound(std::mem::take(batch)))
+                .is_err()
             {
                 break;
+            }
+            if let Some(wake) = wake {
+                wake();
             }
         }
         let route_end = Instant::now();
@@ -900,131 +997,235 @@ struct ConnectionState {
     control: HashMap<GhostIndex, EntityRef>,
 }
 
-fn run_io(
+/// One I/O thread's state: phase 1 (ingest) and phase 7 (send).
+struct Io<'a> {
     config: ServerConfig,
-    events: &Receiver<IoEvent>,
-    proposals_tx: &SyncSender<Vec<Proposal>>,
-    inbound_tx: &SyncSender<Vec<(ConnectionId, Inbound)>>,
-    downlinks: &[Sender<Datagram>],
-    published: &AtomicU64,
-    recyclers: &Recyclers,
-) -> IoMetrics {
-    let wire = config.replication.wire;
-    let mut metrics = IoMetrics::default();
-    let mut connections: HashMap<ConnectionId, ConnectionState> = HashMap::new();
-    let mut proposals: Vec<Proposal> = Vec::new();
-    let mut inbound: Vec<(ConnectionId, Inbound)> = Vec::new();
-    let mut ingest_ns = 0u64;
-    let mut send_ns = 0u64;
-    let mut last_tick = published.load(Ordering::Acquire);
-    let mut packet = ClientStatePacket::default();
+    wire: WireConfig,
+    proposals_tx: &'a SyncSender<Vec<Proposal>>,
+    inbound_tx: &'a SyncSender<Vec<(ConnectionId, Inbound)>>,
+    published: &'a AtomicU64,
+    recyclers: &'a Recyclers,
+    metrics: IoMetrics,
+    connections: HashMap<ConnectionId, ConnectionState>,
+    proposals: Vec<Proposal>,
+    inbound: Vec<(ConnectionId, Inbound)>,
+    ingest_ns: u64,
+    send_ns: u64,
+    last_tick: u64,
+    packet: ClientStatePacket,
+}
 
-    while let Ok(event) = events.recv() {
-        let counter = config.counter_at(published.load(Ordering::Acquire));
-        let allocations_before = allocations(counter);
-        let mut transport = 0;
+impl<'a> Io<'a> {
+    fn new(
+        config: ServerConfig,
+        proposals_tx: &'a SyncSender<Vec<Proposal>>,
+        inbound_tx: &'a SyncSender<Vec<(ConnectionId, Inbound)>>,
+        published: &'a AtomicU64,
+        recyclers: &'a Recyclers,
+    ) -> Self {
+        Self {
+            config,
+            wire: config.replication.wire,
+            proposals_tx,
+            inbound_tx,
+            published,
+            recyclers,
+            metrics: IoMetrics::default(),
+            connections: HashMap::new(),
+            proposals: Vec::new(),
+            inbound: Vec::new(),
+            ingest_ns: 0,
+            send_ns: 0,
+            last_tick: published.load(Ordering::Acquire),
+            packet: ClientStatePacket::default(),
+        }
+    }
+
+    fn counter(&self) -> Option<fn() -> u64> {
+        self.config
+            .counter_at(self.published.load(Ordering::Acquire))
+    }
+
+    /// Phase 1 for one message: decode, validate, and queue for the writer
+    /// or the coordinator.
+    fn ingest(&mut self, conn: ConnectionId, channel: Channel, bytes: &[u8]) {
         let start = Instant::now();
-        match event {
-            IoEvent::Datagram(datagram) => {
-                metrics.received += 1;
-                metrics.received_bytes += datagram.bytes.len() as u64;
-                let conn = datagram.conn;
-                match datagram.channel {
-                    Channel::Lifecycle => match ClientLifecycle::from_bytes(&datagram.bytes, &wire)
-                    {
-                        Ok(message) => inbound.push((conn, Inbound::Lifecycle(message))),
-                        Err(_) => metrics.decode_errors += 1,
-                    },
-                    Channel::State => match packet.decode_bytes_into(&datagram.bytes, &wire) {
-                        Ok(()) => {
-                            let state = connections.entry(conn).or_default();
-                            match state.extender.extend(packet.seq) {
-                                Some(seq) => {
-                                    if let Some(ack) = &packet.ack {
-                                        inbound.push((conn, Inbound::Ack(InlineAck::new(ack))));
-                                    }
-                                    for report in &packet.reports {
-                                        match state.control.get(&report.ghost) {
-                                            Some(&entity) => proposals.push(Proposal {
-                                                conn,
-                                                entity,
-                                                epoch: report.epoch,
-                                                // The writer requires reports newer than 0.
-                                                seq: seq + 1,
-                                                motion: report.motion,
-                                            }),
-                                            None => metrics.unknown_reports += 1,
-                                        }
-                                    }
+        self.metrics.received += 1;
+        self.metrics.received_bytes += bytes.len() as u64;
+        match channel {
+            Channel::Lifecycle => match ClientLifecycle::from_bytes(bytes, &self.wire) {
+                Ok(message) => self.inbound.push((conn, Inbound::Lifecycle(message))),
+                Err(_) => self.metrics.decode_errors += 1,
+            },
+            Channel::State => match self.packet.decode_bytes_into(bytes, &self.wire) {
+                Ok(()) => {
+                    let state = self.connections.entry(conn).or_default();
+                    match state.extender.extend(self.packet.seq) {
+                        Some(seq) => {
+                            if let Some(ack) = &self.packet.ack {
+                                self.inbound.push((conn, Inbound::Ack(InlineAck::new(ack))));
+                            }
+                            for report in &self.packet.reports {
+                                match state.control.get(&report.ghost) {
+                                    Some(&entity) => self.proposals.push(Proposal {
+                                        conn,
+                                        entity,
+                                        epoch: report.epoch,
+                                        // The writer requires reports newer than 0.
+                                        seq: seq + 1,
+                                        motion: report.motion,
+                                    }),
+                                    None => self.metrics.unknown_reports += 1,
                                 }
-                                None => metrics.stale_packets += 1,
                             }
                         }
-                        Err(_) => metrics.decode_errors += 1,
-                    },
-                }
-                ingest_ns += start.elapsed().as_nanos() as u64;
-            }
-            IoEvent::Outbound(mut batch) => {
-                for out in &mut batch {
-                    if let Some(conn) = out.conn {
-                        let state = connections.entry(conn).or_default();
-                        state.control.extend(out.control.iter().copied());
-                        let downlink = &downlinks[conn.0 as usize % downlinks.len()];
-                        let transport_before = allocations(counter);
-                        for bytes in out.lifecycle_messages() {
-                            metrics.sent += 1;
-                            let _ = downlink.send(Datagram {
-                                conn,
-                                channel: Channel::Lifecycle,
-                                bytes: bytes.to_vec(),
-                            });
-                        }
-                        if let Some(bytes) = out.state_packet() {
-                            metrics.sent += 1;
-                            let _ = downlink.send(Datagram {
-                                conn,
-                                channel: Channel::State,
-                                bytes: bytes.to_vec(),
-                            });
-                        }
-                        transport += allocations(counter) - transport_before;
+                        None => self.metrics.stale_packets += 1,
                     }
-                    out.clear();
                 }
-                recyclers.outbound.put(batch);
-                metrics.transport_allocations += transport;
-                send_ns += start.elapsed().as_nanos() as u64;
-            }
-            IoEvent::Shutdown => break,
+                Err(_) => self.metrics.decode_errors += 1,
+            },
         }
-
-        let tick = published.load(Ordering::Acquire);
-        if tick != last_tick {
-            // Hand this tick's batches over and close its metrics.
-            if !proposals.is_empty() {
-                let empty = recyclers.proposals.take().unwrap_or_default();
-                let batch = std::mem::replace(&mut proposals, empty);
-                let count = batch.len() as u64;
-                if let Err(TrySendError::Full(_)) = proposals_tx.try_send(batch) {
-                    metrics.dropped_proposals += count;
-                }
-            }
-            if !inbound.is_empty() {
-                let empty = recyclers.inbound.take().unwrap_or_default();
-                let batch = std::mem::replace(&mut inbound, empty);
-                let count = batch.len() as u64;
-                if let Err(TrySendError::Full(_)) = inbound_tx.try_send(batch) {
-                    metrics.dropped_inbound += count;
-                }
-            }
-            metrics.ingest.record(ingest_ns / 1_000);
-            metrics.send.record(send_ns / 1_000);
-            ingest_ns = 0;
-            send_ns = 0;
-            last_tick = tick;
-        }
-        metrics.allocations += allocations(counter) - allocations_before - transport;
+        self.ingest_ns += start.elapsed().as_nanos() as u64;
     }
-    metrics
+
+    /// Phase 7 for one batch: hand each client's messages to `send`.
+    /// Returns the allocations made inside `send`.
+    fn outbound(
+        &mut self,
+        mut batch: Vec<Outbound>,
+        counter: Option<fn() -> u64>,
+        send: &mut dyn FnMut(ConnectionId, Channel, &[u8]),
+    ) -> u64 {
+        let start = Instant::now();
+        let mut transport = 0;
+        for out in &mut batch {
+            if let Some(conn) = out.conn {
+                let state = self.connections.entry(conn).or_default();
+                state.control.extend(out.control.iter().copied());
+                let before = allocations(counter);
+                for bytes in out.lifecycle_messages() {
+                    self.metrics.sent += 1;
+                    send(conn, Channel::Lifecycle, bytes);
+                }
+                if let Some(bytes) = out.state_packet() {
+                    self.metrics.sent += 1;
+                    send(conn, Channel::State, bytes);
+                }
+                transport += allocations(counter) - before;
+            }
+            out.clear();
+        }
+        self.recyclers.outbound.put(batch);
+        self.send_ns += start.elapsed().as_nanos() as u64;
+        transport
+    }
+
+    /// Hands this tick's batches over once the writer has started a new tick.
+    fn end_tick_if_changed(&mut self) {
+        let tick = self.published.load(Ordering::Acquire);
+        if tick == self.last_tick {
+            return;
+        }
+        if !self.proposals.is_empty() {
+            let empty = self.recyclers.proposals.take().unwrap_or_default();
+            let batch = std::mem::replace(&mut self.proposals, empty);
+            let count = batch.len() as u64;
+            if let Err(TrySendError::Full(_)) = self.proposals_tx.try_send(batch) {
+                self.metrics.dropped_proposals += count;
+            }
+        }
+        if !self.inbound.is_empty() {
+            let empty = self.recyclers.inbound.take().unwrap_or_default();
+            let batch = std::mem::replace(&mut self.inbound, empty);
+            let count = batch.len() as u64;
+            if let Err(TrySendError::Full(_)) = self.inbound_tx.try_send(batch) {
+                self.metrics.dropped_inbound += count;
+            }
+        }
+        self.metrics.ingest.record(self.ingest_ns / 1_000);
+        self.metrics.send.record(self.send_ns / 1_000);
+        self.ingest_ns = 0;
+        self.send_ns = 0;
+        self.last_tick = tick;
+    }
+
+    /// Serves channel datagrams until shutdown.
+    fn run_channels(
+        mut self,
+        events: &Receiver<IoEvent>,
+        downlinks: &[Sender<Datagram>],
+    ) -> IoMetrics {
+        while let Ok(event) = events.recv() {
+            let counter = self.counter();
+            let before = allocations(counter);
+            let mut transport = 0;
+            match event {
+                IoEvent::Datagram(datagram) => {
+                    self.ingest(datagram.conn, datagram.channel, &datagram.bytes);
+                }
+                IoEvent::Outbound(batch) => {
+                    transport = self.outbound(batch, counter, &mut |conn, channel, bytes| {
+                        let downlink = &downlinks[conn.0 as usize % downlinks.len()];
+                        let _ = downlink.send(Datagram {
+                            conn,
+                            channel,
+                            bytes: bytes.to_vec(),
+                        });
+                    });
+                    self.metrics.transport_allocations += transport;
+                }
+                IoEvent::Shutdown => break,
+            }
+            self.end_tick_if_changed();
+            self.metrics.allocations += allocations(counter) - before - transport;
+        }
+        self.metrics
+    }
+
+    /// Serves a driver until shutdown, then gives it back.
+    fn run_driver(
+        mut self,
+        events: &Receiver<IoEvent>,
+        mut driver: Box<dyn IoDriver>,
+    ) -> IoOutcome {
+        'serve: loop {
+            loop {
+                let counter = self.counter();
+                let before = allocations(counter);
+                let mut transport = 0;
+                match events.try_recv() {
+                    Ok(IoEvent::Datagram(datagram)) => {
+                        self.ingest(datagram.conn, datagram.channel, &datagram.bytes);
+                    }
+                    Ok(IoEvent::Outbound(batch)) => {
+                        transport = self.outbound(batch, counter, &mut |conn, channel, bytes| {
+                            driver.send(conn, channel, bytes);
+                        });
+                        let flush_start = Instant::now();
+                        let flush_before = allocations(counter);
+                        driver.flush();
+                        transport += allocations(counter) - flush_before;
+                        self.send_ns += flush_start.elapsed().as_nanos() as u64;
+                        self.metrics.transport_allocations += transport;
+                    }
+                    Ok(IoEvent::Shutdown) | Err(TryRecvError::Disconnected) => break 'serve,
+                    Err(TryRecvError::Empty) => break,
+                }
+                self.end_tick_if_changed();
+                self.metrics.allocations += allocations(counter) - before - transport;
+            }
+            let counter = self.counter();
+            let before = allocations(counter);
+            let mut own = 0;
+            driver.wait(DRIVER_WAIT, &mut |conn, channel, bytes| {
+                let own_before = allocations(counter);
+                self.ingest(conn, channel, bytes);
+                own += allocations(counter) - own_before;
+            });
+            self.metrics.allocations += own;
+            self.metrics.transport_allocations += allocations(counter) - before - own;
+            self.end_tick_if_changed();
+        }
+        (self.metrics, Some(driver))
+    }
 }
