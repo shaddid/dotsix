@@ -2,7 +2,7 @@
 
 Working codebase for the GTA VI multiplayer framework described in
 `docs/multiplayer-framework-consolidated-plan.md` (v0.3, with
-decision records DR-001 to DR-003 in Appendix A).
+decision records DR-001 to DR-004 in Appendix A).
 
 Nothing here touches the game. Per the plan, the engine-independent core is
 built first, while the engine adapter waits for a retail PC release.
@@ -29,15 +29,17 @@ them.
 | `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool with a shared encoding cache, recycled buffers between threads, I/O and script threads, per-phase metrics. Loopback transport only. | Section 4.1; DR-003 |
 | `crates/dotsix-bots` | Headless protocol client: applies lifecycle and state, acknowledges, reports its own motion, and counts every protocol violation. | Section 19.2 |
 | `crates/dotsix-bench` | Loopback harness, end-to-end consistency test, and the `skeleton` benchmark that produced DR-003's results and checks the section 10.1 budgets nightly (`.github/workflows/scale.yml`). | DR-003; sections 10.1, 19.2 |
+| `crates/dotsix-transport-bench` | Transport benchmark: quinn vs GameNetworkingSockets (opt-in `gns` feature, native library via `tools/gns`), with server, clients, and a lossy relay as separate processes. | Section 9.1; DR-004 |
 
 Planned next, in order (section 20.1):
 
-1. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
-2. Distributed bots on the chosen transport, with the server on its own
-   machine, and the 2,048-player nightly run on a reference-class
-   self-hosted runner (section 19.2).
-3. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
-4. Luau script host (DR-002).
+1. Distributed bots on quinn (DR-004, once accepted), with the server on its
+   own machine, and the 2,048-player nightly run on a reference-class
+   self-hosted runner (section 19.2). Then drive `quinn-proto` directly
+   on the I/O threads and measure Windows hosting with an external load
+   generator.
+2. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
+3. Luau script host (DR-002).
 
 Protocol follow-ups: entity dependencies in spawn records (seats,
 attachments), prepared authority handoff (section 7.3), and coverage-guided

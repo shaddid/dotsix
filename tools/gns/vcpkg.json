@@ -1,0 +1,9 @@
+{
+  "name": "dotsix-gns-bench",
+  "version-string": "0.0.0",
+  "description": "Native dependency of the transport benchmark's GameNetworkingSockets backend (opt-in).",
+  "dependencies": [
+    "gamenetworkingsockets"
+  ],
+  "builtin-baseline": "0e54c56a29db185d784a3afeb864b8ca822c1866"
+}

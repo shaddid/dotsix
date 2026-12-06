@@ -4,3 +4,6 @@
 # Local tool data
 .serena/
 .codegraph/
+
+# vcpkg manifest-mode output (transport benchmark)
+/tools/gns/vcpkg_installed/
