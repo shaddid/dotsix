@@ -31,6 +31,7 @@ them.
 | `crates/dotsix-net` | quinn transport for the section 9.1 channels: state in datagrams, lifecycle and control frames on one ordered stream, several server endpoints, paced admission. The server side is a `quinn-proto` driver run on the pipeline's I/O threads (`driver`), with the async server kept for comparison; bots use the async client. | Section 9.1; DR-004 |
 | `crates/dotsix-bench` | Loopback harness, end-to-end consistency tests, the `skeleton` benchmark that produced DR-003's results, and the `distributed` harness: server and bots in separate processes or machines over `dotsix-net`. Both check the section 10.1 budgets nightly (`.github/workflows/scale.yml`). | DR-003; sections 10.1, 19.2 |
 | `crates/dotsix-transport-bench` | Transport benchmark: quinn vs GameNetworkingSockets (opt-in `gns` feature, native library via `tools/gns`), with server, clients, and a lossy relay as separate processes. | Section 9.1; DR-004 |
+| `tools/distributed` | Container image for the distributed harness: the server or the bots, run confined on another machine (over Tailscale or any shared network). | Section 19.2 |
 
 Planned next, in order (section 20.1):
 
