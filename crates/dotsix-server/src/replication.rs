@@ -47,8 +47,10 @@ pub struct ReplicationConfig {
 
 impl ReplicationConfig {
     /// Starting values for the skeleton: a 1,024-ghost connection, 256
-    /// relevant entities (section 10.1's starting experiment), and 1,200-byte
-    /// state packets (section 9.1).
+    /// relevant entities (section 10.1's starting experiment), and state
+    /// packets of 1,162 bytes: what one QUIC datagram carries in the 1,200
+    /// bytes of UDP payload every path allows (section 9.1;
+    /// `dotsix_net::STATE_BUDGET`).
     pub fn provisional(wire: WireConfig) -> Self {
         Self {
             wire,
@@ -56,7 +58,7 @@ impl ReplicationConfig {
             max_relevant: 256,
             refresh_interval: 10,
             max_spawns_per_tick: 16,
-            packet_budget_bits: 1_200 * 8,
+            packet_budget_bits: 1_162 * 8,
             sent_window: 64,
         }
     }

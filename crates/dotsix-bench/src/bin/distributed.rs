@@ -268,6 +268,10 @@ fn server(args: &Args) -> Result<bool, Error> {
         wire,
         "bots rebuild the server's wire configuration"
     );
+    assert!(
+        scenario.server.replication.packet_budget_bits <= dotsix_net::STATE_BUDGET * 8,
+        "state packets must fit one datagram on every path"
+    );
 
     // Messages reach the pipeline once it starts; bots send nothing before
     // their first lifecycle message, so earlier ones are counted, not queued.

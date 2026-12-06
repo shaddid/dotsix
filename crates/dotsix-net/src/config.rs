@@ -9,14 +9,19 @@ use quinn::{Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt};
 /// Name the server's certificate is issued for and clients verify.
 pub const SERVER_NAME: &str = "dotsix";
 
-/// UDP payload size used from the first packet. It leaves room for state
-/// packets of the full 1,200-byte budget (section 9.1) after QUIC's header,
-/// frame, and authentication overhead, and fits the 1,280-byte IPv6 minimum
-/// path once IPv4 headers are added. Path MTU discovery may raise it.
-pub const INITIAL_MTU: u16 = 1_280;
+/// UDP payload size used from the first packet and never gone below: the
+/// 1,200 bytes every QUIC path must carry (RFC 9000, section 14). Larger
+/// sizes are not safe to assume: VPNs and WireGuard tunnels (Tailscale
+/// included) carry 1,280-byte IP packets, PPPoE and some mobile paths less
+/// than 1,500. Path MTU discovery raises it where the path allows.
+pub const INITIAL_MTU: u16 = 1_200;
 
-/// Largest state message the server encodes (section 9.1).
-pub const STATE_BUDGET: usize = 1_200;
+/// Largest state message the server encodes (section 9.1): what one QUIC
+/// datagram carries in [`INITIAL_MTU`] bytes of UDP payload, so every state
+/// message fits every path. 1,200 less the 1-RTT packet overhead quinn
+/// reserves (1 byte of flags, an 8-byte connection id, a 4-byte packet
+/// number, a 16-byte tag) and the datagram frame's 9-byte bound.
+pub const STATE_BUDGET: usize = 1_162;
 
 /// Socket buffer size: Windows defaults to 64 KiB, which one second of a
 /// 2,048-client server's traffic overflows many times (DR-004).
@@ -47,6 +52,7 @@ pub fn transport() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport
         .initial_mtu(INITIAL_MTU)
+        .min_mtu(INITIAL_MTU)
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(30_000))))
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .max_concurrent_uni_streams(VarInt::from_u32(0))

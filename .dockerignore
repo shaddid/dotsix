@@ -1,0 +1,6 @@
+# Build context for tools/*/Dockerfile images built from the repository root.
+target
+.git
+.github
+docs
+**/*.der
