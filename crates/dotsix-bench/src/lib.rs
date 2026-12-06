@@ -217,6 +217,19 @@ impl Scenario {
     }
 }
 
+impl Scenario {
+    /// The same players on the design map instead of a map grown to keep
+    /// density fixed: 10,000 NPCs on 4 × 4 km, so density rises with the
+    /// player count, as it would on one game map.
+    pub fn on_design_map(mut self) -> Self {
+        self.half_extent = DESIGN_HALF_EXTENT;
+        self.npcs = DESIGN_NPCS as usize;
+        self.server.workload.half_extent = DESIGN_HALF_EXTENT;
+        self.server.workload.moves_per_tick = self.npcs / 20;
+        self
+    }
+}
+
 fn random_motion(rng: &mut Rng, center: [f32; 2], half_extent: f32) -> MotionState {
     MotionState {
         position: [
