@@ -40,6 +40,9 @@ const SOCKET: Token = Token(0);
 const WAKER: Token = Token(1);
 /// Receive buffer per batch slot: large enough for a GRO batch.
 const SLOT: usize = 64 * 1024;
+/// Connections released at once when a paced flush starts; the rest follow
+/// at an even rate over the pacing window.
+const PACE_BURST: usize = 16;
 /// Handshakes waiting for a slot; beyond this, new ones are dropped and the
 /// client retransmits.
 const MAX_WAITING: usize = 4_096;
@@ -185,6 +188,12 @@ struct Conn {
     outbox: Vec<u8>,
     written: usize,
     dirty: bool,
+    /// Waiting in the pacing queue. Its messages are held here, not given
+    /// to quinn, until it is released: a packet arriving meanwhile would
+    /// otherwise send them early.
+    queued: bool,
+    /// State messages held while queued.
+    held: Vec<Bytes>,
     timer: Option<Instant>,
     /// Holds one of the driver's handshake slots until its hello.
     handshaking: bool,
@@ -215,6 +224,13 @@ pub struct Driver {
     ids: HashMap<ConnectionId, ConnectionHandle>,
     timers: BinaryHeap<Reverse<(Instant, usize)>>,
     dirty: Vec<ConnectionHandle>,
+    /// Connections with sends queued since the last flush, released over
+    /// `pace_window` (see [`Driver::set_pacing`]).
+    queued: VecDeque<ConnectionHandle>,
+    pace_window: Option<Duration>,
+    pace_start: Instant,
+    pace_total: usize,
+    pace_released: usize,
     receive_slots: Vec<u8>,
     transmit: Vec<u8>,
     sink: Sink,
@@ -299,6 +315,11 @@ impl Driver {
             ids: HashMap::new(),
             timers: BinaryHeap::new(),
             dirty: Vec::new(),
+            queued: VecDeque::new(),
+            pace_window: None,
+            pace_start: Instant::now(),
+            pace_total: 0,
+            pace_released: 0,
             receive_slots: vec![0; slots * SLOT],
             transmit: Vec::with_capacity(64 * 1024),
             sink,
@@ -321,6 +342,77 @@ impl Driver {
         self.conns.len()
     }
 
+    /// Spreads what each [`Driver::flush`] sends over `window` instead of
+    /// sending it at once: the first few connections go immediately, the
+    /// rest at an even rate. A tick's state leaves as one burst of about one
+    /// packet per client otherwise, which shallow queues on the path (a
+    /// software tunnel's interface, a cheap router) drop. Replies to incoming
+    /// packets and timers are never delayed. `None` (the default) disables
+    /// pacing.
+    pub fn set_pacing(&mut self, window: Option<Duration>) {
+        self.pace_window = window.filter(|window| !window.is_zero());
+        if self.pace_window.is_none() {
+            self.release_all();
+        }
+    }
+
+    fn release_all(&mut self) {
+        while let Some(handle) = self.queued.pop_front() {
+            self.unqueue(handle);
+        }
+    }
+
+    fn unqueue(&mut self, handle: ConnectionHandle) {
+        if let Some(conn) = self.conns.get_mut(&handle) {
+            conn.queued = false;
+            let mut held = std::mem::take(&mut conn.held);
+            for bytes in held.drain(..) {
+                send_datagram(conn, bytes, &self.shared.counters);
+            }
+            // Kept for its capacity.
+            conn.held = held;
+            write_outbox(conn);
+        }
+        self.mark(handle);
+    }
+
+    /// Marks the connections due under the pacing schedule for driving.
+    fn release_due(&mut self, now: Instant) {
+        let Some(window) = self.pace_window else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(self.pace_start);
+        // Once the window has passed, everything waiting goes, including
+        // messages queued after the flush (control messages from `wait`).
+        let due = if elapsed >= window {
+            usize::MAX
+        } else {
+            let paced = self.pace_total as u128 * elapsed.as_nanos() / window.as_nanos();
+            (PACE_BURST + paced as usize).min(self.pace_total)
+        };
+        while self.pace_released < due {
+            let Some(handle) = self.queued.pop_front() else {
+                break;
+            };
+            self.unqueue(handle);
+            self.pace_released += 1;
+        }
+    }
+
+    /// When the next paced connection is due, if any are waiting.
+    fn next_release(&self) -> Option<Instant> {
+        let window = self.pace_window?;
+        if self.queued.is_empty() {
+            return None;
+        }
+        if self.pace_released >= self.pace_total {
+            return Some(self.pace_start + window);
+        }
+        let paced = (self.pace_released + 1).saturating_sub(PACE_BURST) as u128;
+        let offset = window.as_nanos() * paced / self.pace_total.max(1) as u128;
+        Some(self.pace_start + Duration::from_nanos(offset as u64))
+    }
+
     fn mark(&mut self, handle: ConnectionHandle) {
         if let Some(conn) = self.conns.get_mut(&handle)
             && !conn.dirty
@@ -335,24 +427,14 @@ impl Driver {
         let Some(&handle) = self.ids.get(&conn) else {
             return;
         };
+        let paced = self.pace_window.is_some();
         let counters = &self.shared.counters;
         let Some(state) = self.conns.get_mut(&handle) else {
             return;
         };
         match channel {
-            Channel::State => {
-                match state
-                    .quic
-                    .datagrams()
-                    .send(Bytes::copy_from_slice(bytes), true)
-                {
-                    Ok(()) => {
-                        Counters::add(&counters.datagrams_sent, 1);
-                        Counters::add(&counters.bytes_sent, bytes.len() as u64);
-                    }
-                    Err(_) => Counters::add(&counters.datagram_failures, 1),
-                }
-            }
+            Channel::State if paced => state.held.push(Bytes::copy_from_slice(bytes)),
+            Channel::State => send_datagram(state, Bytes::copy_from_slice(bytes), counters),
             Channel::Lifecycle | Channel::Control => {
                 let tag = if channel == Channel::Lifecycle {
                     TAG_LIFECYCLE
@@ -366,15 +448,30 @@ impl Driver {
                 state.outbox.extend_from_slice(bytes);
                 Counters::add(&counters.frames_sent, 1);
                 Counters::add(&counters.bytes_sent, bytes.len() as u64);
-                write_outbox(state);
             }
         }
-        self.mark(handle);
+        if !paced {
+            write_outbox(state);
+            self.mark(handle);
+        } else if !state.queued {
+            state.queued = true;
+            self.queued.push_back(handle);
+        }
     }
 
-    /// Transmits everything queued since the last flush.
+    /// Transmits everything queued since the last flush: at once, or over
+    /// the pacing window ([`Driver::set_pacing`]), continued by
+    /// [`Driver::wait`].
     pub fn flush(&mut self) {
-        self.drive_dirty(Instant::now(), &mut |_, _, _| {});
+        let now = Instant::now();
+        if self.pace_window.is_some() {
+            // Anything left from the previous flush joins this schedule.
+            self.pace_start = now;
+            self.pace_total = self.queued.len();
+            self.pace_released = 0;
+            self.release_due(now);
+        }
+        self.drive_dirty(now, &mut |_, _, _| {});
     }
 
     /// Runs timers, sends queued control messages, waits up to `timeout`
@@ -388,8 +485,13 @@ impl Driver {
         let now = Instant::now();
         self.send_control();
         self.run_timers(now);
+        self.release_due(now);
         self.drive_dirty(now, receive);
-        let timeout = self.timers.peek().map_or(timeout, |Reverse((at, _))| {
+        let next = [
+            self.timers.peek().map(|Reverse((at, _))| *at),
+            self.next_release(),
+        ];
+        let timeout = next.into_iter().flatten().fold(timeout, |timeout, at| {
             timeout.min(at.saturating_duration_since(now))
         });
         if self.poll.poll(&mut self.events, Some(timeout)).is_err() {
@@ -403,12 +505,14 @@ impl Driver {
         self.send_control();
         self.run_timers(now);
         self.admit(now);
+        self.release_due(now);
         self.drive_dirty(now, receive);
     }
 
     /// Closes every connection and drives them until they are gone or
     /// `grace` passes.
     pub fn close(&mut self, grace: Duration) {
+        self.release_all();
         let now = Instant::now();
         let handles: Vec<ConnectionHandle> = self.conns.keys().copied().collect();
         for handle in handles {
@@ -552,6 +656,8 @@ impl Driver {
                             outbox: Vec::new(),
                             written: 0,
                             dirty: false,
+                            queued: false,
+                            held: Vec::new(),
                             timer: None,
                             handshaking: true,
                         },
@@ -793,11 +899,27 @@ impl Driver {
     }
 }
 
-/// Writes as much of the outbox as stream flow control allows.
+/// Gives one state message to quinn.
+fn send_datagram(conn: &mut Conn, bytes: Bytes, counters: &Counters) {
+    let len = bytes.len() as u64;
+    match conn.quic.datagrams().send(bytes, true) {
+        Ok(()) => {
+            Counters::add(&counters.datagrams_sent, 1);
+            Counters::add(&counters.bytes_sent, len);
+        }
+        Err(_) => Counters::add(&counters.datagram_failures, 1),
+    }
+}
+
+/// Writes as much of the outbox as stream flow control allows, unless the
+/// connection is waiting to be released by the pacer.
 fn write_outbox(conn: &mut Conn) {
     let Some(id) = conn.stream else {
         return;
     };
+    if conn.queued {
+        return;
+    }
     while conn.written < conn.outbox.len() {
         match conn
             .quic

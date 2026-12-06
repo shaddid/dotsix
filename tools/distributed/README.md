@@ -101,8 +101,9 @@ The bots container publishes nothing: it connects out through the host.
   `--pids-limit` cap what it takes from the host. A Tailscale ACL can narrow
   it further, to UDP 47100–47103 between the two machines.
 - **Tunnels.** A VPN tunnel works for control and small runs, but a software
-  tunnel's interface queue can overflow on the server's per-tick bursts
-  above a few hundred players. For large runs, send game traffic over a
+  tunnel's interface queue can overflow on the server's per-tick sends
+  above a few hundred players. The server paces each tick's sends over 10 ms
+  (`--pace-ms`) to soften this. For large runs, send game traffic over a
   direct path, with the ports allowed from the bot machine's address only.
   Published Docker ports bypass host firewalls such as ufw, so on a public
   address use `--network host` with `--bind ADDRESS:47100` and a firewall
