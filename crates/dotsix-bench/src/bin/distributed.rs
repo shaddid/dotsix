@@ -669,6 +669,13 @@ fn bots(args: &Args) -> Result<bool, Error> {
     Ok(snapshots < count as usize)
 }
 
+/// Each bot thread's tick is split into this many phases. Each bot keeps
+/// one phase, so it still sends once per tick at a steady interval, but the
+/// thread's bots do not all send at the same instant. Real clients' send
+/// times are spread across the tick; a burst of every bot at once overflows
+/// shallow queues on the bot machine's path (a tunnel, a home router).
+const BOT_PHASES: usize = 8;
+
 /// Runs one thread's bots until each has answered End or lost its connection.
 fn run_bots(mut slots: Vec<Slot>, events: &mpsc::Receiver<Event>) -> (BotStats, Duration, usize) {
     let index_of: HashMap<ConnectionId, usize> = slots
@@ -678,6 +685,7 @@ fn run_bots(mut slots: Vec<Slot>, events: &mpsc::Receiver<Event>) -> (BotStats, 
         .collect();
     let mut interval = Duration::from_micros(33_333);
     let mut deadline = Instant::now();
+    let mut phase = 0;
     let mut busy = Duration::ZERO;
     let mut snapshots = 0;
     let mut stats = BotStats::default();
@@ -746,14 +754,15 @@ fn run_bots(mut slots: Vec<Slot>, events: &mpsc::Receiver<Event>) -> (BotStats, 
             }
         }
         let dt = interval.as_secs_f32();
-        for slot in &mut slots {
+        for slot in slots.iter_mut().skip(phase).step_by(BOT_PHASES) {
             if let (Some(bot), Some(link), false) = (&mut slot.bot, &slot.link, slot.done)
                 && let Some(bytes) = bot.tick(dt)
             {
                 link.send(Channel::State, bytes);
             }
         }
-        deadline += interval;
+        phase = (phase + 1) % BOT_PHASES;
+        deadline += interval / BOT_PHASES as u32;
         let now = Instant::now();
         busy += now - work_start;
         if deadline > now {
