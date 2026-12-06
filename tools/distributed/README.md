@@ -100,6 +100,13 @@ The bots container publishes nothing: it connects out through the host.
   the image's non-root user confine the process; `--cpus`, `--memory`, and
   `--pids-limit` cap what it takes from the host. A Tailscale ACL can narrow
   it further, to UDP 47100–47103 between the two machines.
+- **Tunnels.** A VPN tunnel works for control and small runs, but a software
+  tunnel's interface queue can overflow on the server's per-tick bursts
+  above a few hundred players. For large runs, send game traffic over a
+  direct path, with the ports allowed from the bot machine's address only.
+  Published Docker ports bypass host firewalls such as ufw, so on a public
+  address use `--network host` with `--bind ADDRESS:47100` and a firewall
+  rule.
 - **Bandwidth.** Downstream is about 70 kbps per player, so 2,048 players
   need about 150 Mbps from server to bots, and about 15 Mbps back. Start at
   256 or 512 players and scale up. If the link is the limit, the bots report
