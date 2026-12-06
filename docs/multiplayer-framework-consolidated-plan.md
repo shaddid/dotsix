@@ -945,10 +945,22 @@ Two findings:
 - **Windows throttles background processes.** Started as a child process without a console, the server got about 1.4 cores. It then skipped 40% of its views and failed consistency, while the same binary started from a shell kept up. Windows 11's power throttling (EcoQoS) caused it. The harness processes now opt out at startup, and the dedicated server must do the same: community hosts start servers from launchers, panels, and service managers.
 - **Packets larger than 1,200 bytes of UDP payload do not cross every path.** Across a 1,280-byte-MTU link (as on Tailscale, WireGuard, and most VPNs), 1,280-byte payloads were dropped: joins took 7 s instead of 0.3 s and bots lost 4.4% of their packets. The transport now starts at QUIC's guaranteed 1,200 bytes, and the state budget is 1,162 bytes, what one datagram carries at that size (section 9.1). With these sizes, the same 1,024-player hot spot across 1,280- and 1,228-byte links lost no packets and refused no datagrams. Normal runs did not change. `tools/distributed` packages the harness as a container image, so the server or the bots can run confined on another machine.
 
+**Across the internet (2026-12-06).** The server ran on a remote VPS, confined in the `tools/distributed` container on a 4-core slice of a shared 8-core host. The bots ran on a home connection about 30 ms away. Dispersed workload, 20-second windows:
+
+| Players | Join | Server cores | Server CPU per player per tick | State received downstream | State received upstream |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 0.5 s | 0.82 | 26.5 µs | 98.9% | 99.0% |
+| 2,048 | 1.6 s | 1.43–1.50 | 23.2–24.4 µs | 92–97% | 87–90% |
+
+Every run had every bot connected and consistent, no overruns or skipped views, and every budget passing. Lost state messages were superseded by later ones, as designed. Counters on both machines put all of the loss in the network between them: the server received fewer packets than the bots sent, and dropped none of those it received. Most likely, one home connection carrying 2,048 players' traffic, about 60,000 small packets per second each way, is the limit of this rig, not of the server; real players each bring their own connection. Larger internet runs should spread the bots over several connections (`--first`/`--count`).
+
+Routed through a VPN tunnel instead, the same 1,024-player run lost about 10% of the server's packets: the tunnel interface's 500-packet queue overflowed. The server sends each tick's packets in one burst, about one per player, and a software tunnel drains them more slowly than they arrive. Large runs should use a direct path. The server should also pace each tick's sends over a few milliseconds instead of bursting them (section 9.1 allows several paced datagrams per tick), so shallow queues on players' paths do not drop them.
+
 Gaps, in order of closure:
 
-- Bots on separate machines have been run only on loopback so far, and the 2,048-player and weekly 2× runs need the reference-class self-hosted runner. Until it is registered, the nightly sweep covers 1,024 players.
+- Bots on a separate machine have reached 2,048 players across the internet, from one connection (above). The 2,048-player nightly and weekly 2× runs still need the reference-class self-hosted runner. Until it is registered, the nightly sweep covers 1,024 players.
 - On Linux, socket receive buffers are capped by `net.core.rmem_max` (208 KiB by default), below the 8 MiB the transport requests. The harness warns about it. Host setup must raise the cap.
+- Each tick's packets leave in one burst; pacing them within the tick is not implemented yet.
 - Workloads are still uniform movement. Hot spots run locally. Convoys, join and leave waves, mass disconnects, and loss profiles through the transport benchmark's relay come next.
 
 ## 20. Implementation milestones and exit criteria
