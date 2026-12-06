@@ -4,10 +4,10 @@
 //!
 //! | Direction | Channel | Message |
 //! |---|---|---|
-//! | server → client | lifecycle (reliable) | [`ServerLifecycle`]: spawn and despawn records |
+//! | server → client | lifecycle (reliable) | [`ServerLifecycle`]: spawn and despawn records, control grants |
 //! | server → client | state (unreliable) | [`StatePacket`]: per-entity state entries |
 //! | client → server | lifecycle (reliable) | [`ClientLifecycle`]: spawn readiness and despawn acknowledgments |
-//! | client → server | state (unreliable) | [`StateAck`]: which state packets were decoded and retained |
+//! | client → server | state (unreliable) | [`ClientStatePacket`]: a [`StateAck`] of decoded and retained state packets, plus motion reports for entities the client controls |
 //!
 //! Full entity references appear only in lifecycle messages; state names
 //! entities by ghost index (section 6.1). The world session is implied by the
@@ -28,9 +28,8 @@ use core::fmt;
 
 use crate::bitstream::{BitReader, BitWriter, DecodeError};
 use crate::ghost::{GhostIndex, index_bits};
-use crate::ids::{EntityRef, WorldSessionEpoch};
+use crate::ids::{AuthorityEpoch, EntityRef, WorldSessionEpoch};
 use crate::quant::{AxisQuantizer, PositionProfile, QuantizeError, QuatCodec, VelocityCodec};
-use crate::seq::seq_newer;
 
 /// Width of the message-type tag on the lifecycle channels; leaves room for
 /// later message types without changing the framing.
@@ -60,12 +59,11 @@ pub enum EncodeError {
     ModelOutOfRange,
     /// More state entries or acknowledgment blocks than the configuration allows.
     TooManyItems,
-    /// State entries are not in strictly increasing ghost-index order.
+    /// State entries or motion reports are not in strictly increasing
+    /// ghost-index order.
     EntriesNotSorted,
     /// A state entry carries no fields.
     EmptyEntry,
-    /// A state packet's baseline is not older than the packet itself.
-    BaselineNotOlder,
     /// Acknowledgment blocks are empty, overlap, touch, are out of order, or
     /// span more than [`MAX_ACK_SPAN`] sequence numbers.
     InvalidAck,
@@ -82,7 +80,6 @@ impl fmt::Display for EncodeError {
             Self::TooManyItems => f.write_str("more items than the configuration allows"),
             Self::EntriesNotSorted => f.write_str("state entries not sorted by ghost index"),
             Self::EmptyEntry => f.write_str("state entry carries no fields"),
-            Self::BaselineNotOlder => f.write_str("baseline is not older than the packet"),
             Self::InvalidAck => f.write_str("malformed acknowledgment blocks"),
         }
     }
@@ -115,6 +112,8 @@ pub struct WireConfig {
     pub max_state_entries: u16,
     /// Most blocks one [`StateAck`] may carry.
     pub max_ack_blocks: u16,
+    /// Most motion reports one [`ClientStatePacket`] may carry.
+    pub max_motion_reports: u16,
 }
 
 impl WireConfig {
@@ -133,6 +132,7 @@ impl WireConfig {
             model_dictionary_size: 1 << 20,
             max_state_entries: 255,
             max_ack_blocks: 16,
+            max_motion_reports: 16,
         }
     }
 
@@ -278,6 +278,20 @@ pub struct DespawnRecord {
     pub reason: DespawnReason,
 }
 
+/// Makes the client the simulation producer of a spawned entity at an
+/// authority epoch (section 7.3). This is the minimal grant the server skeleton
+/// needs for players' own characters; prepared handoff between producers is a
+/// later addition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlGrant {
+    /// The controlled entity's ghost index.
+    pub ghost: GhostIndex,
+    /// The binding the grant applies to; a grant for another binding is stale.
+    pub subscription: SubscriptionRevision,
+    /// Epoch the client's motion reports must carry.
+    pub epoch: AuthorityEpoch,
+}
+
 /// Server-to-client lifecycle channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ServerLifecycle {
@@ -285,6 +299,8 @@ pub enum ServerLifecycle {
     Spawn(SpawnRecord),
     /// An entity left the client's scope or was destroyed.
     Despawn(DespawnRecord),
+    /// The client now produces an entity's simulation state.
+    Control(ControlGrant),
 }
 
 /// Client-to-server lifecycle channel.
@@ -307,9 +323,14 @@ pub enum ClientLifecycle {
     },
 }
 
-/// Changed fields of one entity in a [`StatePacket`]. An absent field is
-/// unchanged from the packet's baseline, or from the spawn record's initial
-/// state if the packet has no baseline or the entity is not in it.
+/// Changed fields of one entity in a [`StatePacket`].
+///
+/// The baseline is per entity and implicit (DR-003): the server sends every
+/// field that changed since the newest state of this binding the client has
+/// acknowledged, or since the spawn record's initial state if it has
+/// acknowledged none. An absent field is therefore unchanged from any state of
+/// the binding the client holds that is at least that new, and the client
+/// applies an entry only if its packet is newer than the state it holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StateEntry {
     /// The entity, by ghost index.
@@ -353,12 +374,33 @@ impl StateEntry {
 pub struct StatePacket {
     /// Packet sequence number; ghost bindings and staleness are judged by it.
     pub seq: u16,
-    /// An earlier packet the client acknowledged; absent fields come from it.
-    /// The client drops the packet if it no longer holds that baseline, and
-    /// never applies a delta to a guessed state (section 9.2).
-    pub baseline: Option<u16>,
     /// Entries in strictly increasing ghost-index order.
     pub entries: Vec<StateEntry>,
+}
+
+/// A controlling client's simulation state for one entity (section 7.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionReport {
+    /// The entity, by ghost index.
+    pub ghost: GhostIndex,
+    /// The epoch from the client's [`ControlGrant`]; reports from other epochs
+    /// are rejected by the server's authority fence.
+    pub epoch: AuthorityEpoch,
+    /// The full motion state.
+    pub motion: MotionState,
+}
+
+/// One unreliable client datagram: an acknowledgment and motion reports
+/// share it, so neither costs a datagram of its own (section 9.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientStatePacket {
+    /// Client packet sequence number; the server ignores reports older than
+    /// one it has already accepted for the same entity and epoch.
+    pub seq: u16,
+    /// State packets decoded and retained, if any.
+    pub ack: Option<StateAck>,
+    /// Reports in strictly increasing ghost-index order.
+    pub reports: Vec<MotionReport>,
 }
 
 /// A run of acknowledged sequence numbers: `newest`, `newest - 1`, and so on,
@@ -505,6 +547,7 @@ fn read_u16_bits(reader: &mut BitReader<'_>) -> Result<u16, DecodeError> {
 
 const SERVER_SPAWN: u64 = 0;
 const SERVER_DESPAWN: u64 = 1;
+const SERVER_CONTROL: u64 = 2;
 const CLIENT_SPAWN_READY: u64 = 0;
 const CLIENT_DESPAWN_ACK: u64 = 1;
 
@@ -535,6 +578,13 @@ impl WireMessage for ServerLifecycle {
                         writer.write_varint(u64::from(revision.0));
                     }
                 }
+                Ok(())
+            }
+            Self::Control(grant) => {
+                writer.write_bits(SERVER_CONTROL, TAG_BITS);
+                write_ghost(writer, grant.ghost, config)?;
+                writer.write_varint(u64::from(grant.subscription.0));
+                writer.write_varint(u64::from(grant.epoch.0));
                 Ok(())
             }
         }
@@ -577,6 +627,11 @@ impl WireMessage for ServerLifecycle {
                     reason,
                 }))
             }
+            SERVER_CONTROL => Ok(Self::Control(ControlGrant {
+                ghost: read_ghost(reader, config)?,
+                subscription: SubscriptionRevision(read_u32(reader)?),
+                epoch: AuthorityEpoch(read_u32(reader)?),
+            })),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -626,11 +681,6 @@ impl WireMessage for StatePacket {
         if self.entries.len() > usize::from(config.max_state_entries) {
             return Err(EncodeError::TooManyItems);
         }
-        if let Some(baseline) = self.baseline
-            && !seq_newer(self.seq, baseline)
-        {
-            return Err(EncodeError::BaselineNotOlder);
-        }
         if self
             .entries
             .windows(2)
@@ -643,10 +693,6 @@ impl WireMessage for StatePacket {
         }
 
         writer.write_bits(u64::from(self.seq), 16);
-        writer.write_bool(self.baseline.is_some());
-        if let Some(baseline) = self.baseline {
-            writer.write_bits(u64::from(baseline), 16);
-        }
         writer.write_varint(self.entries.len() as u64);
         for entry in &self.entries {
             write_ghost(writer, entry.ghost, config)?;
@@ -666,15 +712,6 @@ impl WireMessage for StatePacket {
 
     fn decode(reader: &mut BitReader<'_>, config: &WireConfig) -> Result<Self, DecodeError> {
         let seq = read_u16_bits(reader)?;
-        let baseline = if reader.read_bool()? {
-            let baseline = read_u16_bits(reader)?;
-            if !seq_newer(seq, baseline) {
-                return Err(DecodeError::InvalidValue);
-            }
-            Some(baseline)
-        } else {
-            None
-        };
         let count = reader.read_varint_max(u64::from(config.max_state_entries))? as usize;
         // Each entry needs at least a ghost index and a field mask, so a claimed
         // count cannot reserve more memory than the input could fill.
@@ -707,11 +744,59 @@ impl WireMessage for StatePacket {
                 velocity,
             });
         }
-        Ok(Self {
-            seq,
-            baseline,
-            entries,
-        })
+        Ok(Self { seq, entries })
+    }
+}
+
+impl WireMessage for ClientStatePacket {
+    fn encode(&self, writer: &mut BitWriter, config: &WireConfig) -> Result<(), EncodeError> {
+        if self.reports.len() > usize::from(config.max_motion_reports) {
+            return Err(EncodeError::TooManyItems);
+        }
+        if self
+            .reports
+            .windows(2)
+            .any(|pair| pair[0].ghost >= pair[1].ghost)
+        {
+            return Err(EncodeError::EntriesNotSorted);
+        }
+        writer.write_bits(u64::from(self.seq), 16);
+        writer.write_bool(self.ack.is_some());
+        if let Some(ack) = &self.ack {
+            ack.encode(writer, config)?;
+        }
+        writer.write_varint(self.reports.len() as u64);
+        for report in &self.reports {
+            write_ghost(writer, report.ghost, config)?;
+            writer.write_varint(u64::from(report.epoch.0));
+            report.motion.encode(writer, config)?;
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut BitReader<'_>, config: &WireConfig) -> Result<Self, DecodeError> {
+        let seq = read_u16_bits(reader)?;
+        let ack = if reader.read_bool()? {
+            Some(StateAck::decode(reader, config)?)
+        } else {
+            None
+        };
+        let count = reader.read_varint_max(u64::from(config.max_motion_reports))? as usize;
+        let mut reports = Vec::with_capacity(count);
+        let mut previous: Option<GhostIndex> = None;
+        for _ in 0..count {
+            let ghost = read_ghost(reader, config)?;
+            if previous.is_some_and(|previous| ghost <= previous) {
+                return Err(DecodeError::InvalidValue);
+            }
+            previous = Some(ghost);
+            reports.push(MotionReport {
+                ghost,
+                epoch: AuthorityEpoch(read_u32(reader)?),
+                motion: MotionState::decode(reader, config)?,
+            });
+        }
+        Ok(Self { seq, ack, reports })
     }
 }
 
@@ -862,7 +947,6 @@ mod tests {
     fn state_packet_round_trips_partial_entries() {
         let packet = StatePacket {
             seq: 3,
-            baseline: Some(65_534),
             entries: vec![
                 StateEntry::full(GhostIndex(2), motion()),
                 StateEntry {
@@ -881,7 +965,6 @@ mod tests {
         };
         let decoded = round_trip(&packet);
         assert_eq!(decoded.seq, packet.seq);
-        assert_eq!(decoded.baseline, packet.baseline);
         assert_eq!(decoded.entries.len(), 3);
         for (a, b) in decoded.entries.iter().zip(&packet.entries) {
             assert_eq!(a.ghost, b.ghost);
@@ -902,61 +985,43 @@ mod tests {
             rotation: None,
             velocity: None,
         };
-        let packet = |entries, baseline| StatePacket {
-            seq: 10,
-            baseline,
-            entries,
-        };
+        let packet = |entries| StatePacket { seq: 10, entries };
         let cases = [
             (
-                packet(vec![entry(4), entry(4)], None),
+                packet(vec![entry(4), entry(4)]),
                 EncodeError::EntriesNotSorted,
             ),
             (
-                packet(vec![entry(5), entry(4)], None),
+                packet(vec![entry(5), entry(4)]),
                 EncodeError::EntriesNotSorted,
             ),
+            (packet(vec![entry(2000)]), EncodeError::GhostOutOfRange),
             (
-                packet(vec![entry(2000)], None),
-                EncodeError::GhostOutOfRange,
-            ),
-            (packet(vec![], Some(10)), EncodeError::BaselineNotOlder),
-            (packet(vec![], Some(11)), EncodeError::BaselineNotOlder),
-            (
-                packet(
-                    vec![StateEntry {
-                        position: None,
-                        ..entry(1)
-                    }],
-                    None,
-                ),
+                packet(vec![StateEntry {
+                    position: None,
+                    ..entry(1)
+                }]),
                 EncodeError::EmptyEntry,
             ),
             (
-                packet(
-                    vec![StateEntry {
-                        position: Some([f32::NAN, 0.0, 0.0]),
-                        ..entry(1)
-                    }],
-                    None,
-                ),
+                packet(vec![StateEntry {
+                    position: Some([f32::NAN, 0.0, 0.0]),
+                    ..entry(1)
+                }]),
                 EncodeError::Quantize(QuantizeError::NonFinite),
             ),
             (
-                packet(
-                    vec![StateEntry {
-                        position: Some([0.0, 0.0, 9000.0]),
-                        ..entry(1)
-                    }],
-                    None,
-                ),
+                packet(vec![StateEntry {
+                    position: Some([0.0, 0.0, 9000.0]),
+                    ..entry(1)
+                }]),
                 EncodeError::Quantize(QuantizeError::OutOfRange),
             ),
         ];
         for (packet, expected) in cases {
             assert_eq!(packet.to_bytes(&config), Err(expected), "{packet:?}");
         }
-        let too_many = packet((0..256).map(entry).collect(), None);
+        let too_many = packet((0..256).map(entry).collect());
         assert_eq!(too_many.to_bytes(&config), Err(EncodeError::TooManyItems));
     }
 
@@ -967,7 +1032,6 @@ mod tests {
         let encode = |ghosts: &[u64], mask: u64| {
             let mut writer = BitWriter::new();
             writer.write_bits(10, 16);
-            writer.write_bool(false);
             writer.write_varint(ghosts.len() as u64);
             for &ghost in ghosts {
                 writer.write_bits(ghost, bits);
@@ -1156,13 +1220,66 @@ mod tests {
         let config = config();
         let packet = StatePacket {
             seq: 0,
-            baseline: None,
             entries: vec![StateEntry::full(GhostIndex(0), motion())],
         };
         let mut writer = BitWriter::new();
         packet.encode(&mut writer, &config).unwrap();
-        // Header: 16 seq + 1 baseline flag + 8 count. Entry: 10 ghost + 3 mask
-        // + 62 position + 32 rotation + 1 escape + 36 velocity.
-        assert_eq!(writer.bit_len(), 25 + 10 + 3 + 62 + 32 + 37);
+        // Header: 16 seq + 8 count. Entry: 10 ghost + 3 mask + 62 position
+        // + 32 rotation + 1 escape + 36 velocity.
+        assert_eq!(writer.bit_len(), 24 + 10 + 3 + 62 + 32 + 37);
+    }
+
+    #[test]
+    fn control_grant_round_trips() {
+        let grant = ServerLifecycle::Control(ControlGrant {
+            ghost: GhostIndex(12),
+            subscription: SubscriptionRevision(40),
+            epoch: AuthorityEpoch(7),
+        });
+        assert_eq!(round_trip(&grant), grant);
+    }
+
+    #[test]
+    fn client_state_packet_round_trips_and_validates() {
+        let config = config();
+        let report = |ghost| MotionReport {
+            ghost: GhostIndex(ghost),
+            epoch: AuthorityEpoch(3),
+            motion: motion(),
+        };
+        let packet = ClientStatePacket {
+            seq: 900,
+            ack: StateAck::from_received(&[10, 11, 13], 16),
+            reports: vec![report(1), report(5)],
+        };
+        let decoded = round_trip(&packet);
+        assert_eq!(decoded.seq, packet.seq);
+        assert_eq!(decoded.ack, packet.ack);
+        assert_eq!(decoded.reports.len(), 2);
+        for (a, b) in decoded.reports.iter().zip(&packet.reports) {
+            assert_eq!((a.ghost, a.epoch), (b.ghost, b.epoch));
+            assert_motion_close(a.motion, b.motion);
+        }
+
+        let empty = ClientStatePacket {
+            seq: 1,
+            ack: None,
+            reports: vec![],
+        };
+        assert_eq!(round_trip(&empty), empty);
+
+        let unsorted = ClientStatePacket {
+            reports: vec![report(5), report(5)],
+            ..empty.clone()
+        };
+        assert_eq!(
+            unsorted.to_bytes(&config),
+            Err(EncodeError::EntriesNotSorted)
+        );
+        let too_many = ClientStatePacket {
+            reports: (0..17).map(report).collect(),
+            ..empty
+        };
+        assert_eq!(too_many.to_bytes(&config), Err(EncodeError::TooManyItems));
     }
 }

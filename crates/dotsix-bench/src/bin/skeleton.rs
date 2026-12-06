@@ -1,0 +1,249 @@
+//! Pipeline skeleton benchmark: DR-003 evidence items 2 to 6.
+//!
+//! Runs a dispersed workload at 256, 512, 1,024, and 2,048 clients at fixed
+//! density, then a hot spot at 2,048, and prints per-phase timings, derived
+//! budgets, allocations, and a consistency check.
+//!
+//! ```text
+//! cargo run --release -p dotsix-bench --bin skeleton -- [--seconds S] [--only CLIENTS]
+//! ```
+
+use dotsix_bench::{Outcome, Scenario, run, verify};
+use dotsix_protocol::ids::WorldSessionEpoch;
+use dotsix_server::metrics::Histogram;
+use dotsix_server::pipeline::ServerConfig;
+
+/// Counts heap allocations per thread, so the server can attribute them to
+/// phases (DR-003 evidence item 5).
+///
+/// Invariants: every call is forwarded unchanged to the system allocator. The
+/// only extra work is incrementing a thread-local counter, which is
+/// const-initialized and has no destructor, so it never allocates and is safe
+/// to touch at any point in a thread's life.
+#[allow(unsafe_code)]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn bump() {
+        let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+    }
+
+    /// The calling thread's allocation count.
+    pub fn count() -> u64 {
+        COUNT.try_with(Cell::get).unwrap_or(0)
+    }
+
+    /// Forwards to [`System`] and counts allocations.
+    pub struct Counting;
+
+    // SAFETY: every method forwards its arguments unchanged to `System`, which
+    // upholds the `GlobalAlloc` contract; `bump` does not allocate.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            bump();
+            // SAFETY: the caller's contract for `alloc` is passed through.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract for `dealloc` is passed through.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            bump();
+            // SAFETY: the caller's contract for `alloc_zeroed` is passed through.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            bump();
+            // SAFETY: the caller's contract for `realloc` is passed through.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: counting::Counting = counting::Counting;
+
+const BOT_THREADS: usize = 4;
+const DESIGN_CLIENTS: f32 = 2_048.0;
+const DESIGN_NPCS: f32 = 10_000.0;
+const DESIGN_HALF_EXTENT: f32 = 2_000.0;
+
+fn scenario(clients: usize, hotspot: bool, seconds: u64) -> Scenario {
+    let threads = std::thread::available_parallelism().map_or(8, usize::from);
+    // Leave the bots their own threads on a shared machine.
+    let mut server = ServerConfig::provisional(
+        WorldSessionEpoch(1),
+        threads.saturating_sub(BOT_THREADS).max(2),
+    );
+    server.alloc_counter = Some(counting::count);
+    // Fixed density: the area and NPC count scale with the client count.
+    let scale = clients as f32 / DESIGN_CLIENTS;
+    let half_extent = DESIGN_HALF_EXTENT * scale.sqrt();
+    let npcs = (DESIGN_NPCS * scale) as usize;
+    // 5% of NPCs change per tick (DR-003 evidence item 2).
+    server.workload.moves_per_tick = npcs / 20;
+    server.workload.half_extent = half_extent;
+    let ticks_per_second = (1.0 / server.tick_interval.as_secs_f64()).round() as u64;
+    Scenario {
+        clients,
+        npcs,
+        hotspot_npcs: if hotspot { 500 } else { 0 },
+        hotspot_players: if hotspot { 256 } else { 0 },
+        half_extent,
+        run_ticks: seconds * ticks_per_second,
+        settle_ticks: 2 * ticks_per_second,
+        bot_threads: BOT_THREADS,
+        server,
+        seed: 2026,
+    }
+}
+
+fn row(name: &str, histogram: &Histogram) {
+    println!(
+        "  {name:<28} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        histogram.count(),
+        histogram.quantile(0.5),
+        histogram.quantile(0.95),
+        histogram.quantile(0.99),
+        histogram.max()
+    );
+}
+
+fn report(title: &str, scenario: &Scenario, outcome: &Outcome) {
+    let report = &outcome.report;
+    let writer = &report.writer;
+    let stage = &report.stage;
+    let tick_us = scenario.server.tick_interval.as_micros() as f64;
+    let ticks = writer.ticks.max(1) as f64;
+    let clients = scenario.clients as f64;
+
+    let mut ingest = Histogram::new();
+    let mut send = Histogram::new();
+    let mut io_allocations = 0;
+    let mut dropped = 0;
+    for io in &report.io {
+        ingest.merge(&io.ingest);
+        send.merge(&io.send);
+        io_allocations += io.allocations;
+        dropped += io.dropped_proposals + io.dropped_inbound;
+    }
+    let mut client_stats = dotsix_server::replication::ClientStats::default();
+    for client in &report.clients {
+        client_stats.add(&client.stats);
+    }
+
+    println!("\n== {title} ==");
+    println!(
+        "  {} clients, {} NPCs (+{} in the hot spot), {} ticks at {:.0} Hz, {} I/O + {} compute threads",
+        scenario.clients,
+        scenario.npcs,
+        scenario.hotspot_npcs,
+        writer.ticks,
+        1e6 / tick_us,
+        scenario.server.io_threads,
+        scenario.server.compute_threads
+    );
+    println!(
+        "  {:<28} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "phase (µs)", "samples", "p50", "p95", "p99", "max"
+    );
+    row("2 apply", &writer.apply);
+    row("3 seal", &writer.seal);
+    row("2+3 serial", &writer.serial);
+    row("4 scripts", &report.script.run);
+    row("5 relevance (wall)", &stage.relevance);
+    row("6 encode (wall)", &stage.encode);
+    row("dispatch and routing", &stage.dispatch);
+    row("1 ingest (per I/O thread)", &ingest);
+    row("7 send (per I/O thread)", &send);
+
+    let framework_us = writer.serial.sum() as f64
+        + stage.dispatch.sum() as f64
+        + (client_stats.relevance_ns + client_stats.encode_ns) as f64 / 1_000.0
+        + ingest.sum() as f64
+        + send.sum() as f64;
+    let elapsed = report.elapsed.as_secs_f64();
+    println!(
+        "  serial share of tick: p99 {:.1}%, max {:.1}% (budget 25%)",
+        writer.serial.quantile(0.99) as f64 / tick_us * 100.0,
+        writer.serial.max() as f64 / tick_us * 100.0
+    );
+    println!(
+        "  framework CPU: {:.1} µs per player per tick (budget 50), {:.2} cores",
+        framework_us / ticks / clients,
+        framework_us / 1e6 / elapsed
+    );
+    println!(
+        "  downstream: {:.1} kbps per player; {:.1} entries per client per tick",
+        client_stats.bytes as f64 * 8.0 / elapsed / clients / 1_000.0,
+        client_stats.entries as f64 / ticks / clients
+    );
+    println!(
+        "  overruns {}, views skipped {} of {}, coordinator lag p99 {} ticks, extra view buffers {}, full copies {}",
+        writer.overruns,
+        stage.skipped,
+        stage.views + stage.skipped,
+        stage.lag.quantile(0.99),
+        writer.views.extra_buffers,
+        writer.views.full_copies
+    );
+    println!(
+        "  allocations per tick: writer {:.1}, phases 5-6 {:.1}, I/O {:.1}",
+        writer.allocations as f64 / ticks,
+        stage.allocations as f64 / ticks,
+        io_allocations as f64 / ticks
+    );
+    let check = verify(outcome);
+    println!(
+        "  consistency: {} ({} bindings compared; {:?}); bot errors {}; dropped queue items {}",
+        if check.consistent() { "ok" } else { "MISMATCH" },
+        check.bindings,
+        check,
+        outcome.bot_stats.decode_errors + outcome.bot_stats.protocol_errors,
+        dropped
+    );
+}
+
+fn main() {
+    let mut seconds = 10;
+    let mut only = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(seconds),
+            "--only" => only = args.next().and_then(|v| v.parse().ok()),
+            _ => {
+                eprintln!("usage: skeleton [--seconds S] [--only CLIENTS]");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let counts: Vec<usize> = match only {
+        Some(clients) => vec![clients],
+        None => vec![256, 512, 1_024, 2_048],
+    };
+    for &clients in &counts {
+        let scenario = scenario(clients, false, seconds);
+        let outcome = run(&scenario).expect("server starts");
+        report(
+            &format!("dispersed, {clients} clients"),
+            &scenario,
+            &outcome,
+        );
+    }
+    if only.is_none() {
+        let scenario = scenario(2_048, true, seconds);
+        let outcome = run(&scenario).expect("server starts");
+        report("hot spot, 2048 clients", &scenario, &outcome);
+    }
+}

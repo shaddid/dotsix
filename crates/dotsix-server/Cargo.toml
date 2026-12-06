@@ -1,0 +1,15 @@
+[package]
+name = "dotsix-server"
+description = "dotsix server: world writer, tick views, replication, and the tick pipeline (DR-003)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dotsix-protocol = { path = "../dotsix-protocol" }
+rayon = "1.12"
+
+[lints]
+workspace = true
