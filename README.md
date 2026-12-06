@@ -26,19 +26,17 @@ them.
 |---|---|---|
 | `crates/dotsix-protocol` | Bit-level encoding, entity references, authority epochs, sequence numbers, ghost indices, quantization, and replication messages (spawn/despawn records, spawn readiness and despawn acknowledgments, state packets with field masks, state acknowledgment ranges). Dependency-free; every decoder rejects bad input with an error instead of panicking. | Sections 6.1, 6.3, 7.3, 9.2, 9.4; DR-001 |
 | `crates/dotsix-netsim` | Deterministic network fault simulator: latency, jitter, loss, duplication, reordering. Its tests run the full spawn/state/despawn lifecycle through the message codecs over faulty links. | Section 20.1, backlog items 5 and 8 |
-| `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool, I/O and script threads, per-phase metrics. Loopback transport only. | Section 4.1; DR-003 |
+| `crates/dotsix-server` | Tick pipeline skeleton: world writer with dirty tracking, three-buffer immutable tick views, per-client relevance and encoding on a `rayon` pool with a shared encoding cache, recycled buffers between threads, I/O and script threads, per-phase metrics. Loopback transport only. | Section 4.1; DR-003 |
 | `crates/dotsix-bots` | Headless protocol client: applies lifecycle and state, acknowledges, reports its own motion, and counts every protocol violation. | Section 19.2 |
 | `crates/dotsix-bench` | Loopback harness, end-to-end consistency test, and the `skeleton` benchmark that produced DR-003's results. | DR-003 |
 
 Planned next, in order (section 20.1):
 
-1. Skeleton follow-ups from DR-003's results: pooled buffers to reach zero
-   steady-state allocation, the shared encoding cache, and an explanation of
-   the slightly faster-than-linear per-player cost.
-2. Distributed bots and nightly budget checks in CI (section 19.2).
-3. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
-4. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
-5. Luau script host (DR-002).
+1. Distributed bots and nightly budget checks in CI, on pinned cores or
+   homogeneous machines (section 19.2; DR-003 follow-up results).
+2. Transport benchmark: quinn vs GameNetworkingSockets (section 9.1).
+3. `dotsix-client-core` and a stand-in client on an open engine (section 20.1).
+4. Luau script host (DR-002).
 
 Protocol follow-ups: entity dependencies in spawn records (seats,
 attachments), prepared authority handoff (section 7.3), and coverage-guided
@@ -53,6 +51,7 @@ cargo fmt --all --check
 
 # Pipeline benchmark (DR-003): 256 to 2,048 clients plus a hot spot
 cargo run --release -p dotsix-bench --bin skeleton -- --seconds 10
+# Add --only 2048 for one size, --threads N to size the server for N cores
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`. CI runs the same three

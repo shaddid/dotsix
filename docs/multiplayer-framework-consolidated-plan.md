@@ -1279,6 +1279,32 @@ What the numbers show:
 - **Join burst:** the largest relevance time, about 12 ms, came on the first tick, when every client ran a full refresh at once instead of the staggered tenth per tick. That is a mass-join burst, still inside the tick.
 - **Consistency:** at the end of every run, every bot held exactly the server's bindings, and every bound entity's motion matched the final view within quantization error. There were zero decode or protocol errors and nothing was dropped from a queue.
 
+**Follow-up results (2026-12-06).** Three changes followed the findings above:
+
+- **Shared encoding cache.** After Relevance, one parallel pass encodes every entity changed since the last processed view, one code per field group. Each client's packet copies those codes for the groups it needs, so any field mask is assembled from at most three codes and no per-mask variants are stored. The packets are byte-identical to per-client encoding, which a protocol test checks.
+- **Recycled buffers.** Outbound packets, inbound batches, motion-report batches, and script command buffers come back to the thread that fills them once they are emptied. Ingest decodes into reused messages, and acknowledgments travel inline instead of in their own allocation. Each client keeps its sent-packet bindings in one ring rather than one list per packet.
+- **Bound-only iteration.** Relevance and Encode visit only a client's bound ghost indices, about 141 at this density, instead of all 1,024.
+
+The machine was noisier on this day than when the first table was measured: `main` measured 26 to 29 µs per player per tick at 2,048 clients, against 18.9 µs in the first table. Only back-to-back runs are compared below.
+
+| Measure, 2,048 clients, 10 s runs | `main` | Follow-ups |
+|---|---:|---:|
+| Framework CPU per player per tick, two alternating pairs | 28.2, 29.4 µs | 11.9, 12.3 µs |
+| Allocations per tick, server only | about 10,000 | 3.8 (last 20 s of a 40 s run) |
+
+The CPU gain comes mostly from bound-only iteration. The cache alone saved little, because quantization was never the main cost of encoding; it matters more as clients share more entities.
+
+**Allocation (evidence item 5) is nearly met.** Over the last 20 seconds of a 40-second run at 2,048 clients, the server allocated 3.8 times per tick: 2.6 in Seal, 1.2 in phases 5–6, and almost none in I/O or scripts. Over the second half of a 10-second run the figure was 14, so the remainder is buffers still growing toward their high-water marks, mainly per-cell lists in the view buffers. It falls with run length. Copies handed to the loopback transport, about 2,100 per tick, are counted separately, because a socket send copies into the kernel instead of allocating.
+
+**Per-player cost growth is mostly the test machine.** The i7-12700K mixes performance and efficiency cores, and pairs of hardware threads share a core. Per-client times are measured on whichever thread ran the client, so they rise as more of the machine is busy. Runs sized with `--threads 12` (2 I/O and 4 compute threads), at 256 and 2,048 clients, twice each:
+
+| Cores the process may use | 256 clients | 2,048 clients | Growth |
+|---|---:|---:|---:|
+| One hardware thread per performance core | 6.3, 6.4 µs | 7.0, 7.0 µs | +10% |
+| All 20 hardware threads | 8.4, 7.4 µs | 10.3, 10.2 µs | +30% |
+
+With default sizing on all 20 threads (4 I/O and 10 compute threads), growth was +107%: 7.2 µs at 256 clients against 14.9 µs at 2,048. On one hardware thread per performance core, the remaining growth is about 10%, mostly in Encode (+28%), consistent with the clients' combined state outgrowing the cache. The F2 scale track should pin cores or use homogeneous machines before it judges linearity.
+
 These figures come from one machine, with loopback I/O and synthetic movement. They support the design but are not capacity claims (section 10.3).
 
 **Fallback.** If Seal is too expensive with three-buffer views, publish only the changed rows as an immutable per-tick change log, and let readers combine the log with a base view refreshed less often. If phase 2 exceeds its share, split it by spatial partition as section 4.1 allows. If the compute pool causes scheduling jitter, replace `rayon` with fixed worker threads, each owning a range of client slots.

@@ -3,6 +3,10 @@
 //! Each connected client has one [`ClientSlot`]. Phase workers borrow slots
 //! mutably, one per task, so client state needs no locks. A slot reads the
 //! sealed [`TickView`] and produces encoded datagrams for its connection.
+//!
+//! Field encoding is shared: [`EncodeCache`] quantizes each changed entity
+//! once per tick, and every client's packet copies those codes. Steady-state
+//! encoding allocates nothing: output goes into buffers the pipeline recycles.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -10,14 +14,16 @@ use dotsix_protocol::bitstream::BitWriter;
 use dotsix_protocol::ghost::{GhostAllocator, GhostError, GhostIndex};
 use dotsix_protocol::ids::{ConnectionId, EntityRef};
 use dotsix_protocol::msg::{
-    ClientLifecycle, ControlGrant, DespawnReason, DespawnRecord, LifecycleRevision,
-    ServerLifecycle, SpawnRecord, StateAck, StateEntry, StatePacket, SubscriptionRevision,
-    WireConfig, WireMessage,
+    AckBlock, ClientLifecycle, ControlGrant, DespawnReason, DespawnRecord, LifecycleRevision,
+    PreparedEntry, ServerLifecycle, SpawnRecord, StateAck, SubscriptionRevision, WireConfig,
+    WireMessage, encode_prepared_state,
 };
+use dotsix_protocol::quant::FieldCode;
 use dotsix_protocol::seq::nearest_extended;
+use rayon::prelude::*;
 
 use crate::view::TickView;
-use crate::world::{GROUP_POSITION, GROUP_ROTATION, GROUP_VELOCITY, Tick};
+use crate::world::{GROUP_POSITION, GROUP_ROTATION, GROUP_VELOCITY, GROUPS, Tick};
 
 /// Replication parameters, the same for every client in the skeleton.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,27 +62,158 @@ impl ReplicationConfig {
     }
 }
 
+/// Most acknowledgment blocks carried inline in an [`Inbound`] message;
+/// further blocks are dropped, which only delays acknowledgment.
+pub const INLINE_ACK_BLOCKS: usize = 16;
+
+/// An acknowledgment copied out of a [`StateAck`] without allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineAck {
+    blocks: [AckBlock; INLINE_ACK_BLOCKS],
+    len: u8,
+}
+
+impl InlineAck {
+    /// The first [`INLINE_ACK_BLOCKS`] blocks of `ack`.
+    pub fn new(ack: &StateAck) -> Self {
+        let mut inline = Self {
+            blocks: [AckBlock { newest: 0, len: 0 }; INLINE_ACK_BLOCKS],
+            len: 0,
+        };
+        for (slot, block) in inline.blocks.iter_mut().zip(&ack.blocks) {
+            *slot = *block;
+            inline.len += 1;
+        }
+        inline
+    }
+
+    /// Every acknowledged sequence number, newest first.
+    pub fn seqs(&self) -> impl Iterator<Item = u16> + '_ {
+        self.blocks[..usize::from(self.len)]
+            .iter()
+            .flat_map(|block| (0..block.len).map(move |i| block.newest.wrapping_sub(i)))
+    }
+}
+
 /// A replication message from the client, routed here by Ingest.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Inbound {
     /// Spawn readiness or a despawn acknowledgment.
     Lifecycle(ClientLifecycle),
     /// State packets the client decoded and retained.
-    Ack(StateAck),
+    Ack(InlineAck),
 }
 
-/// What one slot produced this tick, for its connection's I/O thread.
+/// What one slot produced this tick, for its connection's I/O thread. The
+/// pipeline recycles these, so the buffers keep their capacity.
 #[derive(Debug, Default)]
 pub struct Outbound {
     /// The connection.
     pub conn: Option<ConnectionId>,
-    /// Encoded lifecycle messages, in order.
-    pub lifecycle: Vec<Vec<u8>>,
-    /// The encoded state packet, if any entry changed.
-    pub state: Option<Vec<u8>>,
+    /// Encoded lifecycle messages, back to back.
+    pub lifecycle: Vec<u8>,
+    /// End offset of each message in `lifecycle`.
+    pub lifecycle_ends: Vec<u32>,
+    /// The encoded state packet; empty if no entry changed.
+    pub state: Vec<u8>,
     /// New control bindings: Ingest resolves motion reports for this ghost to
     /// this entity.
     pub control: Vec<(GhostIndex, EntityRef)>,
+}
+
+impl Outbound {
+    /// Whether there is nothing to send or record.
+    pub fn is_empty(&self) -> bool {
+        self.lifecycle_ends.is_empty() && self.state.is_empty() && self.control.is_empty()
+    }
+
+    /// Empties every buffer, keeping its capacity.
+    pub fn clear(&mut self) {
+        self.conn = None;
+        self.lifecycle.clear();
+        self.lifecycle_ends.clear();
+        self.state.clear();
+        self.control.clear();
+    }
+
+    /// The encoded lifecycle messages, in order.
+    pub fn lifecycle_messages(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let mut start = 0;
+        self.lifecycle_ends.iter().map(move |&end| {
+            let message = &self.lifecycle[start..end as usize];
+            start = end as usize;
+            message
+        })
+    }
+
+    /// The encoded state packet, if any.
+    pub fn state_packet(&self) -> Option<&[u8]> {
+        (!self.state.is_empty()).then_some(self.state.as_slice())
+    }
+}
+
+/// Field codes for every slot of the latest processed view, so each changed
+/// entity is quantized once per tick however many clients see it (DR-003).
+#[derive(Debug, Default)]
+pub struct EncodeCache {
+    codes: Vec<[FieldCode; GROUPS]>,
+    tick: Tick,
+    updated: u64,
+}
+
+impl EncodeCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Re-encodes, on the current `rayon` pool, every live slot with a field
+    /// group changed after the last update. Call once per view before phase 6.
+    pub fn update(&mut self, view: &TickView, wire: &WireConfig) {
+        let since = self.tick;
+        self.codes
+            .resize(view.slot_count(), [FieldCode::default(); GROUPS]);
+        self.updated += self
+            .codes
+            .par_chunks_mut(512)
+            .enumerate()
+            .map(|(chunk, codes)| {
+                let mut updated = 0;
+                for (offset, code) in codes.iter_mut().enumerate() {
+                    let slot = (chunk * 512 + offset) as u32;
+                    if view.entity(slot).is_none()
+                        || view.changed(slot).iter().all(|&tick| tick <= since)
+                    {
+                        continue;
+                    }
+                    let motion = view.motion(slot);
+                    let encode = |result: Result<FieldCode, _>| {
+                        result.unwrap_or_else(|error| {
+                            panic!("accepted motion must be encodable: {error:?}")
+                        })
+                    };
+                    *code = [
+                        encode(wire.position.code(motion.position)),
+                        encode(wire.rotation.code(motion.rotation)),
+                        encode(wire.velocity.code(motion.velocity)),
+                    ];
+                    updated += 1;
+                }
+                updated
+            })
+            .sum::<u64>();
+        self.tick = view.tick();
+    }
+
+    /// Codes of `slot`, by field group.
+    pub fn codes(&self, slot: u32) -> &[FieldCode; GROUPS] {
+        &self.codes[slot as usize]
+    }
+
+    /// Slot encodings computed so far.
+    pub fn updated(&self) -> u64 {
+        self.updated
+    }
 }
 
 /// Counters for one client slot.
@@ -137,14 +274,18 @@ struct Ghost {
     phase: Phase,
     /// Newest tick of this binding's state the client acknowledged.
     acked: Tick,
+    /// Position of the ghost index in `ClientSlot::order`.
+    order_pos: u16,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct SentPacket {
     seq: u64,
     tick: Tick,
     acked: bool,
-    ghosts: Vec<(GhostIndex, SubscriptionRevision)>,
+    /// Where this packet's bindings start in the slot's sent-ghost stream.
+    ghosts_start: u64,
+    ghosts_len: u32,
 }
 
 /// One client's replication state.
@@ -155,6 +296,14 @@ pub struct ClientSlot {
     own_slot: u32,
     ghosts: GhostAllocator,
     bound: Vec<Option<Ghost>>,
+    /// Bound ghost indices, so per-tick work visits only bindings rather than
+    /// every index (most of the capacity is unused).
+    order: Vec<u16>,
+    doomed: Vec<u16>,
+    /// Bindings of every remembered sent packet, oldest first; element `i` is
+    /// number `sent_ghosts_base + i` of the stream.
+    sent_ghosts: VecDeque<(GhostIndex, SubscriptionRevision)>,
+    sent_ghosts_base: u64,
     releasing: HashMap<GhostIndex, SubscriptionRevision>,
     next_subscription: u32,
     next_seq: u64,
@@ -163,8 +312,9 @@ pub struct ClientSlot {
     wanted: Vec<(f32, u32)>,
     wanted_set: HashSet<EntityRef>,
     to_spawn: VecDeque<u32>,
-    entries: Vec<StateEntry>,
+    entries: Vec<PreparedEntry>,
     entry_ghosts: Vec<(GhostIndex, SubscriptionRevision)>,
+    scratch: Vec<u8>,
     rotate: usize,
     stats: ClientStats,
     /// This tick's output, taken by the pipeline after phase 6.
@@ -200,6 +350,10 @@ impl ClientSlot {
             own_slot,
             ghosts: GhostAllocator::new(capacity).expect("ghost capacity is at least 1"),
             bound: vec![None; usize::from(capacity)],
+            order: Vec::with_capacity(config.max_relevant + 1),
+            doomed: Vec::new(),
+            sent_ghosts: VecDeque::new(),
+            sent_ghosts_base: 0,
             releasing: HashMap::new(),
             next_subscription: 0,
             next_seq: 0,
@@ -210,6 +364,7 @@ impl ClientSlot {
             to_spawn: VecDeque::new(),
             entries: Vec::new(),
             entry_ghosts: Vec::new(),
+            scratch: Vec::new(),
             rotate: 0,
             stats: ClientStats::default(),
             out: Outbound::default(),
@@ -253,13 +408,17 @@ impl ClientSlot {
     }
 
     fn emit(&mut self, message: ServerLifecycle, config: &ReplicationConfig) {
-        match message.to_bytes(&config.wire) {
-            Ok(bytes) => {
-                self.stats.bytes += bytes.len() as u64;
-                self.out.lifecycle.push(bytes);
-            }
-            Err(error) => panic!("server produced an unencodable lifecycle message: {error}"),
+        let mut writer = BitWriter::reuse(std::mem::take(&mut self.scratch));
+        if let Err(error) = message.encode(&mut writer, &config.wire) {
+            panic!("server produced an unencodable lifecycle message: {error}");
         }
+        let bytes = writer.finish();
+        self.stats.bytes += bytes.len() as u64;
+        self.out.lifecycle.extend_from_slice(&bytes);
+        self.out
+            .lifecycle_ends
+            .push(self.out.lifecycle.len() as u32);
+        self.scratch = bytes;
     }
 
     fn handle_inbound(&mut self) {
@@ -296,7 +455,7 @@ impl ClientSlot {
         self.inbound = inbound;
     }
 
-    fn apply_ack(&mut self, ack: &StateAck) {
+    fn apply_ack(&mut self, ack: &InlineAck) {
         let Some(newest_sent) = self.next_seq.checked_sub(1) else {
             self.stats.unknown_acks += ack.seqs().count() as u64;
             return;
@@ -319,7 +478,9 @@ impl ClientSlot {
                 continue;
             }
             packet.acked = true;
-            for &(ghost, subscription) in &packet.ghosts {
+            let start = (packet.ghosts_start - self.sent_ghosts_base) as usize;
+            let end = start + packet.ghosts_len as usize;
+            for &(ghost, subscription) in self.sent_ghosts.range(start..end) {
                 if let Some(Some(bound)) = self.bound.get_mut(usize::from(ghost.0))
                     && bound.subscription == subscription
                 {
@@ -333,6 +494,13 @@ impl ClientSlot {
         let Some(bound) = self.bound[usize::from(ghost.0)].take() else {
             return;
         };
+        let position = usize::from(bound.order_pos);
+        self.order.swap_remove(position);
+        if let Some(&moved) = self.order.get(position)
+            && let Some(moved) = &mut self.bound[usize::from(moved)]
+        {
+            moved.order_pos = position as u16;
+        }
         let released = self.ghosts.begin_release(bound.entity);
         debug_assert_eq!(released, Ok(ghost));
         self.releasing.insert(ghost, bound.subscription);
@@ -371,7 +539,9 @@ impl ClientSlot {
             phase: Phase::Pending,
             // The spawn carries the state as of this view.
             acked: view.tick(),
+            order_pos: self.order.len() as u16,
         });
+        self.order.push(ghost.0);
         self.stats.spawns += 1;
         self.emit(
             ServerLifecycle::Spawn(SpawnRecord {
@@ -407,16 +577,18 @@ impl ClientSlot {
         self.handle_inbound();
 
         // Entities that no longer exist leave immediately.
-        for index in 0..self.bound.len() {
-            if let Some(bound) = self.bound[index]
-                && view.entity(bound.slot) != Some(bound.entity)
-            {
-                self.despawn(
-                    GhostIndex(index as u16),
-                    DespawnReason::Destroyed(LifecycleRevision(0)),
-                    config,
-                );
-            }
+        let mut doomed = std::mem::take(&mut self.doomed);
+        doomed.clear();
+        doomed.extend(self.order.iter().copied().filter(|&ghost| {
+            self.bound[usize::from(ghost)]
+                .is_some_and(|bound| view.entity(bound.slot) != Some(bound.entity))
+        }));
+        for &ghost in &doomed {
+            self.despawn(
+                GhostIndex(ghost),
+                DespawnReason::Destroyed(LifecycleRevision(0)),
+                config,
+            );
         }
 
         let refresh = (view.tick() + u64::from(self.conn.0))
@@ -449,12 +621,13 @@ impl ClientSlot {
                     self.wanted_set.insert(entity);
                 }
             }
-            for index in 0..self.bound.len() {
-                if let Some(bound) = self.bound[index]
-                    && !self.wanted_set.contains(&bound.entity)
-                {
-                    self.despawn(GhostIndex(index as u16), DespawnReason::StreamOut, config);
-                }
+            doomed.clear();
+            doomed.extend(self.order.iter().copied().filter(|&ghost| {
+                self.bound[usize::from(ghost)]
+                    .is_some_and(|bound| !self.wanted_set.contains(&bound.entity))
+            }));
+            for &ghost in &doomed {
+                self.despawn(GhostIndex(ghost), DespawnReason::StreamOut, config);
             }
             self.to_spawn.clear();
             for &(_, slot) in &self.wanted {
@@ -465,6 +638,7 @@ impl ClientSlot {
                 }
             }
         }
+        self.doomed = doomed;
 
         let mut spawned = 0;
         while spawned < config.max_spawns_per_tick {
@@ -485,24 +659,22 @@ impl ClientSlot {
     }
 
     /// Phase 6: builds this tick's state packet from every live binding whose
-    /// fields changed since the client's acknowledged state (DR-003).
-    pub fn encode(&mut self, view: &TickView, config: &ReplicationConfig) {
+    /// fields changed since the client's acknowledged state (DR-003), copying
+    /// field codes from `cache`, which must be updated for `view`.
+    pub fn encode(&mut self, view: &TickView, cache: &EncodeCache, config: &ReplicationConfig) {
         let wire = &config.wire;
+        // Sequence number and a two-byte entry count.
         let header_bits = 16 + 16;
-        let ghost_bits = wire.ghost_bits() as usize + 3;
-        let field_bits = [
-            wire.position.bits() as usize,
-            wire.rotation.total_bits() as usize,
-            1 + 3 * 32,
-        ];
-        let mut budget = config.packet_budget_bits.saturating_sub(header_bits);
+        let entry_bits = wire.ghost_bits() + 3;
+        let mut budget = config.packet_budget_bits.saturating_sub(header_bits) as u32;
 
         self.entries.clear();
         self.entry_ghosts.clear();
-        let count = self.bound.len();
+        let count = self.order.len();
         let mut last_included = None;
         for step in 0..count {
-            let index = (self.rotate + step) % count;
+            let position = (self.rotate + step) % count;
+            let index = usize::from(self.order[position]);
             let Some(bound) = self.bound[index] else {
                 continue;
             };
@@ -514,69 +686,153 @@ impl ClientSlot {
             if !(send(GROUP_POSITION) || send(GROUP_ROTATION) || send(GROUP_VELOCITY)) {
                 continue;
             }
-            let bits = ghost_bits
-                + [GROUP_POSITION, GROUP_ROTATION, GROUP_VELOCITY]
-                    .iter()
-                    .filter(|&&group| send(group))
-                    .map(|&group| field_bits[group])
-                    .sum::<usize>();
+            let codes = cache.codes(bound.slot);
+            let entry = PreparedEntry {
+                ghost: GhostIndex(index as u16),
+                position: send(GROUP_POSITION).then_some(codes[GROUP_POSITION]),
+                rotation: send(GROUP_ROTATION).then_some(codes[GROUP_ROTATION]),
+                velocity: send(GROUP_VELOCITY).then_some(codes[GROUP_VELOCITY]),
+            };
+            let bits = entry.bits(wire);
+            debug_assert!(bits >= entry_bits);
             if bits > budget || self.entries.len() == usize::from(wire.max_state_entries) {
                 break;
             }
             budget -= bits;
-            let motion = view.motion(bound.slot);
-            self.entries.push(StateEntry {
-                ghost: GhostIndex(index as u16),
-                position: send(GROUP_POSITION).then_some(motion.position),
-                rotation: send(GROUP_ROTATION).then_some(motion.rotation),
-                velocity: send(GROUP_VELOCITY).then_some(motion.velocity),
-            });
+            self.entries.push(entry);
             self.entry_ghosts
                 .push((GhostIndex(index as u16), bound.subscription));
-            last_included = Some(index);
+            last_included = Some(position);
         }
-        if let Some(index) = last_included {
-            self.rotate = (index + 1) % count;
+        if let Some(position) = last_included {
+            self.rotate = (position + 1) % count;
         }
         if self.entries.is_empty() {
             return;
         }
         self.entries.sort_unstable_by_key(|entry| entry.ghost);
 
-        let packet = StatePacket {
-            seq: self.next_seq as u16,
-            entries: std::mem::take(&mut self.entries),
-        };
-        let mut writer = BitWriter::with_capacity(config.packet_budget_bits / 8 + 8);
-        let encoded = packet.encode(&mut writer, wire);
-        self.entries = packet.entries;
-        if let Err(error) = encoded {
+        let mut buffer = std::mem::take(&mut self.out.state);
+        // Allocate a packet-sized buffer once; recycled buffers keep it.
+        buffer.reserve(config.packet_budget_bits / 8 + 8);
+        let mut writer = BitWriter::reuse(buffer);
+        if let Err(error) =
+            encode_prepared_state(&mut writer, wire, self.next_seq as u16, &self.entries)
+        {
             panic!("server produced an unencodable state packet: {error}");
         }
         let bytes = writer.finish();
 
-        let mut record = if self.sent.len() >= config.sent_window {
-            self.sent.pop_front().unwrap_or_default()
-        } else {
-            SentPacket::default()
-        };
-        record.seq = self.next_seq;
-        record.tick = view.tick();
-        record.acked = false;
-        record.ghosts.clear();
-        record.ghosts.extend_from_slice(&self.entry_ghosts);
-        self.sent.push_back(record);
+        if self.sent.len() >= config.sent_window
+            && let Some(oldest) = self.sent.pop_front()
+        {
+            self.sent_ghosts.drain(..oldest.ghosts_len as usize);
+            self.sent_ghosts_base += u64::from(oldest.ghosts_len);
+        }
+        self.sent.push_back(SentPacket {
+            seq: self.next_seq,
+            tick: view.tick(),
+            acked: false,
+            ghosts_start: self.sent_ghosts_base + self.sent_ghosts.len() as u64,
+            ghosts_len: self.entry_ghosts.len() as u32,
+        });
+        self.sent_ghosts.extend(self.entry_ghosts.iter().copied());
         self.next_seq += 1;
 
         self.stats.packets += 1;
         self.stats.entries += self.entries.len() as u64;
         self.stats.bytes += bytes.len() as u64;
-        self.out.state = Some(bytes);
+        self.out.state = bytes;
+    }
+
+    /// Entities bound to this client's ghost indices: its relevant set.
+    pub fn relevant_count(&self) -> usize {
+        self.ghosts.bound_count()
     }
 
     /// Records phase timings measured by the pipeline.
     pub fn record_time(&mut self, relevance_ns: u64, encode_ns: u64) {
         self.stats.relevance_ns += relevance_ns;
         self.stats.encode_ns += encode_ns;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::ViewPool;
+    use crate::world::{REST, World, WorldConfig};
+    use dotsix_protocol::ids::WorldSessionEpoch;
+    use dotsix_protocol::msg::{EntityKind, MotionState};
+
+    fn at(x: f32, y: f32) -> MotionState {
+        MotionState {
+            position: [x, y, 0.0],
+            ..REST
+        }
+    }
+
+    #[test]
+    fn inline_ack_matches_and_truncates() {
+        let ack = StateAck::from_received(&[10, 9, 7, 3, 2, 1], 16).unwrap();
+        let inline = InlineAck::new(&ack);
+        assert!(inline.seqs().eq(ack.seqs()));
+
+        let many: Vec<u64> = (0..40).map(|i| 100 + 2 * i).collect();
+        let ack = StateAck::from_received(&many, 40).unwrap();
+        let inline = InlineAck::new(&ack);
+        assert_eq!(inline.seqs().count(), INLINE_ACK_BLOCKS);
+        assert!(inline.seqs().eq(ack.seqs().take(INLINE_ACK_BLOCKS)));
+    }
+
+    #[test]
+    fn outbound_frames_lifecycle_messages_and_clears() {
+        let mut out = Outbound::default();
+        assert!(out.is_empty());
+        out.lifecycle.extend_from_slice(&[1, 2, 3, 4, 5]);
+        out.lifecycle_ends.extend_from_slice(&[2, 5]);
+        out.state.extend_from_slice(&[9]);
+        let messages: Vec<&[u8]> = out.lifecycle_messages().collect();
+        assert_eq!(messages, vec![&[1, 2][..], &[3, 4, 5][..]]);
+        assert_eq!(out.state_packet(), Some(&[9][..]));
+        let capacity = out.lifecycle.capacity();
+        out.clear();
+        assert!(out.is_empty());
+        assert_eq!(out.state_packet(), None);
+        assert_eq!(out.lifecycle.capacity(), capacity);
+    }
+
+    #[test]
+    fn encode_cache_re_encodes_only_changed_slots() {
+        let wire = WireConfig::provisional(WorldSessionEpoch(1), 1_024);
+        let mut world = World::new(WorldConfig::provisional(WorldSessionEpoch(1)));
+        let mut pool = ViewPool::new(3);
+        world.begin_tick();
+        let entities: Vec<_> = (0..10)
+            .map(|i| {
+                world
+                    .spawn(EntityKind::Ped, 1, at(i as f32 * 10.0, 0.0), None)
+                    .unwrap()
+            })
+            .collect();
+        let mut cache = EncodeCache::new();
+        let view = pool.seal(&mut world);
+        cache.update(&view, &wire);
+        assert_eq!(cache.updated(), 10);
+        drop(view);
+
+        world.begin_tick();
+        world.move_entity(entities[3], at(500.0, 7.0));
+        let view = pool.seal(&mut world);
+        cache.update(&view, &wire);
+        assert_eq!(cache.updated(), 11);
+        let slot = world.slot_of(entities[3]).unwrap();
+        assert_eq!(
+            cache.codes(slot)[GROUP_POSITION],
+            wire.position.code([500.0, 7.0, 0.0]).unwrap()
+        );
+        // Re-running on the same view encodes nothing.
+        cache.update(&view, &wire);
+        assert_eq!(cache.updated(), 11);
     }
 }

@@ -9,12 +9,17 @@
 //!
 //! The skeleton's transport is a loopback: datagrams arrive through
 //! [`Uplink`] and leave through caller-supplied channels, so the pipeline can
-//! be measured before a transport is chosen (section 9.1).
+//! be measured before a transport is chosen (section 9.1). Handing a datagram
+//! to a downlink copies it, as a socket send would; those copies are counted
+//! apart from the server's own allocations.
+//!
+//! Buffers handed between threads come back through [`Recycler`]s once
+//! emptied, so a warmed-up pipeline does not allocate.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,7 +33,8 @@ use rayon::prelude::*;
 
 use crate::metrics::Histogram;
 use crate::replication::{
-    BindingSummary, ClientSlot, ClientStats, Inbound, Outbound, ReplicationConfig,
+    BindingSummary, ClientSlot, ClientStats, EncodeCache, Inbound, InlineAck, Outbound,
+    ReplicationConfig,
 };
 use crate::script::{Command, CommandBuffer, NpcWorkload, NpcWorkloadConfig};
 use crate::view::{TickView, ViewPool, ViewPoolStats};
@@ -74,6 +80,9 @@ pub struct ServerConfig {
     /// Returns the calling thread's allocation count, if the host installs a
     /// counting allocator; used to report allocations per phase.
     pub alloc_counter: Option<fn() -> u64>,
+    /// Allocations are counted only for work on later ticks, so warm-up
+    /// growth of reused buffers does not hide the steady state.
+    pub measure_from_tick: u64,
 }
 
 impl ServerConfig {
@@ -97,7 +106,13 @@ impl ServerConfig {
             },
             queue_capacity: 1 << 16,
             alloc_counter: None,
+            measure_from_tick: 0,
         }
+    }
+
+    /// The allocation counter, if allocations for work on `tick` are measured.
+    fn counter_at(&self, tick: u64) -> Option<fn() -> u64> {
+        self.alloc_counter.filter(|_| tick > self.measure_from_tick)
     }
 }
 
@@ -130,6 +145,45 @@ impl core::fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
+
+/// A free list shared between the thread that fills buffers and the thread
+/// that empties them.
+struct Recycler<T>(Arc<Mutex<Vec<T>>>);
+
+impl<T> Clone for Recycler<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Recycler<T> {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    fn put(&self, item: T) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(item);
+    }
+
+    fn take(&self) -> Option<T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).pop()
+    }
+
+    fn drain_into(&self, out: &mut Vec<T>) {
+        out.append(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+#[derive(Clone)]
+struct Recyclers {
+    proposals: Recycler<Vec<Proposal>>,
+    inbound: Recycler<Vec<(ConnectionId, Inbound)>>,
+    outbound: Recycler<Vec<Outbound>>,
+    commands: Recycler<Vec<Command>>,
+}
 
 /// A validated motion report on its way to the writer.
 #[derive(Debug, Clone, Copy)]
@@ -190,8 +244,12 @@ pub struct WriterMetrics {
     pub commands: u64,
     /// View pool counters.
     pub views: ViewPoolStats,
-    /// Heap allocations during Apply and Seal.
+    /// Heap allocations during Apply and Seal, after `measure_from_tick`.
     pub allocations: u64,
+    /// Of `allocations`, those during Seal.
+    pub seal_allocations: u64,
+    /// Ticks after `measure_from_tick`.
+    pub measured_ticks: u64,
 }
 
 /// Replication-coordinator metrics.
@@ -205,12 +263,21 @@ pub struct StageMetrics {
     pub dispatch: Histogram,
     /// Views processed.
     pub views: u64,
+    /// Encode-cache update wall time per processed view, µs.
+    pub cache: Histogram,
+    /// Entity encodings the cache computed.
+    pub cache_updates: u64,
     /// Views skipped because a newer one was already sealed (deadline misses).
     pub skipped: u64,
     /// How many ticks behind the writer each processed view was.
     pub lag: Histogram,
-    /// Heap allocations during phases 5 and 6, across the pool.
+    /// Heap allocations during phases 5 and 6, across the pool and the
+    /// coordinator.
     pub allocations: u64,
+    /// Of `allocations`, those in per-client phase 5 work.
+    pub relevance_allocations: u64,
+    /// Of `allocations`, those in per-client phase 6 work.
+    pub encode_allocations: u64,
 }
 
 /// One I/O thread's metrics.
@@ -234,8 +301,11 @@ pub struct IoMetrics {
     pub dropped_proposals: u64,
     /// Replication messages dropped because the coordinator queue was full.
     pub dropped_inbound: u64,
-    /// Heap allocations.
+    /// Heap allocations, excluding the loopback transport's.
     pub allocations: u64,
+    /// Heap allocations by the loopback transport: datagram copies and
+    /// channel blocks, which a socket send would not make.
+    pub transport_allocations: u64,
 }
 
 /// Script-worker metrics.
@@ -247,6 +317,8 @@ pub struct ScriptMetrics {
     pub skipped: u64,
     /// Commands emitted.
     pub commands: u64,
+    /// Heap allocations.
+    pub allocations: u64,
 }
 
 /// One client's final state.
@@ -380,6 +452,12 @@ pub fn start(
     let (stage_view_tx, stage_view_rx) = mpsc::sync_channel::<Arc<TickView>>(2);
     let (script_view_tx, script_view_rx) = mpsc::sync_channel::<Arc<TickView>>(2);
     let (inbound_tx, inbound_rx) = mpsc::sync_channel::<Vec<(ConnectionId, Inbound)>>(capacity);
+    let recyclers = Recyclers {
+        proposals: Recycler::new(),
+        inbound: Recycler::new(),
+        outbound: Recycler::new(),
+        commands: Recycler::new(),
+    };
     let mut io_senders = Vec::new();
     let mut io_receivers = Vec::new();
     for _ in 0..config.io_threads.max(1) {
@@ -400,6 +478,7 @@ pub fn start(
     let writer = {
         let stop = Arc::clone(&stop);
         let tick = Arc::clone(&tick);
+        let recyclers = recyclers.clone();
         spawn("dotsix-writer".into())
             .spawn(move || {
                 run_writer(
@@ -411,6 +490,7 @@ pub fn start(
                     &command_rx,
                     &stage_view_tx,
                     &script_view_tx,
+                    &recyclers,
                 )
             })
             .map_err(thread_error)?
@@ -419,6 +499,7 @@ pub fn start(
     let stage = {
         let io_senders = io_senders.clone();
         let tick = Arc::clone(&tick);
+        let recyclers = recyclers.clone();
         spawn("dotsix-replication".into())
             .spawn(move || {
                 run_stage(
@@ -429,6 +510,7 @@ pub fn start(
                     &stage_view_rx,
                     &inbound_rx,
                     &io_senders,
+                    &recyclers,
                 )
             })
             .map_err(thread_error)?
@@ -436,8 +518,9 @@ pub fn start(
 
     let script = {
         let active = Arc::clone(&scripts_active);
+        let recyclers = recyclers.clone();
         spawn("dotsix-script-0".into())
-            .spawn(move || run_script(config, &active, &script_view_rx, &command_tx))
+            .spawn(move || run_script(config, &active, &script_view_rx, &command_tx, &recyclers))
             .map_err(thread_error)?
     };
 
@@ -448,9 +531,14 @@ pub fn start(
         let inbound = inbound_tx.clone();
         let downlinks = Arc::clone(&downlinks);
         let tick = Arc::clone(&tick);
+        let recyclers = recyclers.clone();
         io.push(
             spawn(format!("dotsix-io-{index}"))
-                .spawn(move || run_io(config, &receiver, &proposals, &inbound, &downlinks, &tick))
+                .spawn(move || {
+                    run_io(
+                        config, &receiver, &proposals, &inbound, &downlinks, &tick, &recyclers,
+                    )
+                })
                 .map_err(thread_error)?,
         );
     }
@@ -481,6 +569,7 @@ fn run_writer(
     commands: &Receiver<CommandBuffer>,
     stage_views: &SyncSender<Arc<TickView>>,
     script_views: &SyncSender<Arc<TickView>>,
+    recyclers: &Recyclers,
 ) -> (WriterMetrics, Arc<TickView>) {
     let mut metrics = WriterMetrics::default();
     let mut pool = ViewPool::new(3);
@@ -500,13 +589,17 @@ fn run_writer(
 
         let tick = world.begin_tick();
         published.store(tick, Ordering::Release);
-        let allocations_before = allocations(config.alloc_counter);
+        let counter = config.counter_at(tick);
+        if counter.is_some() {
+            metrics.measured_ticks += 1;
+        }
+        let allocations_before = allocations(counter);
         let apply_start = Instant::now();
 
         // 1. Authority commits and lease expiry: none in the skeleton yet.
         // 2. Client proposals, in arrival order per connection.
-        while let Ok(batch) = proposals.try_recv() {
-            for proposal in batch {
+        while let Ok(mut batch) = proposals.try_recv() {
+            for proposal in batch.drain(..) {
                 match world.accept_report(
                     proposal.entity,
                     proposal.conn,
@@ -526,14 +619,15 @@ fn run_writer(
                     }
                 }
             }
+            recyclers.proposals.put(batch);
         }
         // 3. Script command buffers by source tick, then resource.
         while let Ok(buffer) = commands.try_recv() {
             buffers.push(buffer);
         }
         buffers.sort_by_key(|buffer| (buffer.source_tick, buffer.resource));
-        for buffer in buffers.drain(..) {
-            for command in buffer.commands {
+        for mut buffer in buffers.drain(..) {
+            for command in buffer.commands.drain(..) {
                 metrics.commands += 1;
                 match command {
                     Command::Move { entity, motion } => {
@@ -549,16 +643,19 @@ fn run_writer(
                     Command::Destroy { entity } => destroys.push(entity),
                 }
             }
+            recyclers.commands.put(buffer.commands);
         }
         // 4. Asynchronous completions: none in the skeleton yet.
         // 5. Destruction, last.
         for entity in destroys.drain(..) {
             world.destroy(entity);
         }
+        let seal_allocations = allocations(counter);
         let seal_start = Instant::now();
         let view = pool.seal(&mut world);
         let seal_end = Instant::now();
-        metrics.allocations += allocations(config.alloc_counter) - allocations_before;
+        metrics.seal_allocations += allocations(counter) - seal_allocations;
+        metrics.allocations += allocations(counter) - allocations_before;
         metrics.apply.record(micros(seal_start - apply_start));
         metrics.seal.record(micros(seal_end - seal_start));
         metrics.serial.record(micros(seal_end - apply_start));
@@ -587,6 +684,7 @@ fn run_writer(
     (metrics, last_view)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stage(
     config: ServerConfig,
     mut slots: Vec<ClientSlot>,
@@ -595,12 +693,17 @@ fn run_stage(
     views: &Receiver<Arc<TickView>>,
     inbound: &Receiver<Vec<(ConnectionId, Inbound)>>,
     io: &[SyncSender<IoEvent>],
+    recyclers: &Recyclers,
 ) -> (StageMetrics, Vec<ClientSummary>) {
     let replication = config.replication;
-    let counter = config.alloc_counter;
     let mut metrics = StageMetrics::default();
     let mut batches: Vec<Vec<Outbound>> = (0..io.len()).map(|_| Vec::new()).collect();
-    let pool_allocations = AtomicU64::new(0);
+    let mut returned: Vec<Vec<Outbound>> = Vec::new();
+    let mut empty_batches: Vec<Vec<Outbound>> = Vec::new();
+    let mut spare: Vec<Outbound> = Vec::new();
+    let mut cache = EncodeCache::new();
+    let relevance_allocations = AtomicU64::new(0);
+    let encode_allocations = AtomicU64::new(0);
 
     while let Ok(mut view) = views.recv() {
         while let Ok(newer) = views.try_recv() {
@@ -613,6 +716,7 @@ fn run_stage(
                 .load(Ordering::Acquire)
                 .saturating_sub(view.tick()),
         );
+        let counter = config.counter_at(view.tick());
         let allocations_before = allocations(counter);
         let dispatch_start = Instant::now();
         while let Ok(mut batch) = inbound.try_recv() {
@@ -621,6 +725,7 @@ fn run_stage(
                     slot.push_inbound(message);
                 }
             }
+            recyclers.inbound.put(batch);
         }
         let relevance_start = Instant::now();
         compute.install(|| {
@@ -629,26 +734,42 @@ fn run_stage(
                 let start = Instant::now();
                 slot.relevance(&view, &replication);
                 slot.record_time(start.elapsed().as_nanos() as u64, 0);
-                pool_allocations.fetch_add(allocations(counter) - before, Ordering::Relaxed);
+                relevance_allocations.fetch_add(allocations(counter) - before, Ordering::Relaxed);
             });
         });
+        let cache_start = Instant::now();
+        let updated_before = cache.updated();
+        compute.install(|| cache.update(&view, &replication.wire));
+        metrics.cache_updates += cache.updated() - updated_before;
         let encode_start = Instant::now();
         compute.install(|| {
             slots.par_iter_mut().for_each(|slot| {
                 let before = allocations(counter);
                 let start = Instant::now();
-                slot.encode(&view, &replication);
+                slot.encode(&view, &cache, &replication);
                 slot.record_time(0, start.elapsed().as_nanos() as u64);
-                pool_allocations.fetch_add(allocations(counter) - before, Ordering::Relaxed);
+                encode_allocations.fetch_add(allocations(counter) - before, Ordering::Relaxed);
             });
         });
         let route_start = Instant::now();
+        // Outbound buffers the I/O threads have sent and emptied.
+        recyclers.outbound.drain_into(&mut returned);
+        for mut batch in returned.drain(..) {
+            spare.append(&mut batch);
+            empty_batches.push(batch);
+        }
         for slot in &mut slots {
-            let out = std::mem::take(&mut slot.out);
-            if out.lifecycle.is_empty() && out.state.is_none() && out.control.is_empty() {
+            if slot.out.is_empty() {
                 continue;
             }
-            batches[slot.conn().0 as usize % io.len()].push(out);
+            let out = std::mem::replace(&mut slot.out, spare.pop().unwrap_or_default());
+            let batch = &mut batches[slot.conn().0 as usize % io.len()];
+            if batch.capacity() == 0
+                && let Some(empty) = empty_batches.pop()
+            {
+                *batch = empty;
+            }
+            batch.push(out);
         }
         for (sender, batch) in io.iter().zip(&mut batches) {
             if !batch.is_empty()
@@ -666,10 +787,13 @@ fn run_stage(
         ));
         metrics
             .relevance
-            .record(micros(encode_start - relevance_start));
+            .record(micros(cache_start - relevance_start));
+        metrics.cache.record(micros(encode_start - cache_start));
         metrics.encode.record(micros(route_start - encode_start));
     }
-    metrics.allocations += pool_allocations.load(Ordering::Relaxed);
+    metrics.relevance_allocations = relevance_allocations.load(Ordering::Relaxed);
+    metrics.encode_allocations = encode_allocations.load(Ordering::Relaxed);
+    metrics.allocations += metrics.relevance_allocations + metrics.encode_allocations;
     let clients = slots
         .iter()
         .map(|slot| ClientSummary {
@@ -687,6 +811,7 @@ fn run_script(
     active: &AtomicBool,
     views: &Receiver<Arc<TickView>>,
     commands: &SyncSender<CommandBuffer>,
+    recyclers: &Recyclers,
 ) -> ScriptMetrics {
     let mut metrics = ScriptMetrics::default();
     let mut workload = NpcWorkload::new(config.workload);
@@ -698,14 +823,17 @@ fn run_script(
         if !active.load(Ordering::Acquire) {
             continue;
         }
+        let counter = config.counter_at(view.tick());
+        let allocations_before = allocations(counter);
         let start = Instant::now();
         let mut buffer = CommandBuffer {
             source_tick: view.tick(),
             resource: 0,
-            commands: Vec::with_capacity(config.workload.moves_per_tick + 2),
+            commands: recyclers.commands.take().unwrap_or_default(),
         };
         workload.run(&view, &mut buffer.commands);
         metrics.run.record(micros(start.elapsed()));
+        metrics.allocations += allocations(counter) - allocations_before;
         metrics.commands += buffer.commands.len() as u64;
         // Command buffers are never dropped (DR-003): block while the writer catches up.
         if commands.send(buffer).is_err() {
@@ -728,9 +856,9 @@ fn run_io(
     inbound_tx: &SyncSender<Vec<(ConnectionId, Inbound)>>,
     downlinks: &[Sender<Datagram>],
     published: &AtomicU64,
+    recyclers: &Recyclers,
 ) -> IoMetrics {
     let wire = config.replication.wire;
-    let counter = config.alloc_counter;
     let mut metrics = IoMetrics::default();
     let mut connections: HashMap<ConnectionId, ConnectionState> = HashMap::new();
     let mut proposals: Vec<Proposal> = Vec::new();
@@ -738,9 +866,12 @@ fn run_io(
     let mut ingest_ns = 0u64;
     let mut send_ns = 0u64;
     let mut last_tick = published.load(Ordering::Acquire);
+    let mut packet = ClientStatePacket::default();
 
     while let Ok(event) = events.recv() {
+        let counter = config.counter_at(published.load(Ordering::Acquire));
         let allocations_before = allocations(counter);
+        let mut transport = 0;
         let start = Instant::now();
         match event {
             IoEvent::Datagram(datagram) => {
@@ -752,15 +883,15 @@ fn run_io(
                         Ok(message) => inbound.push((conn, Inbound::Lifecycle(message))),
                         Err(_) => metrics.decode_errors += 1,
                     },
-                    Channel::State => match ClientStatePacket::from_bytes(&datagram.bytes, &wire) {
-                        Ok(packet) => {
+                    Channel::State => match packet.decode_bytes_into(&datagram.bytes, &wire) {
+                        Ok(()) => {
                             let state = connections.entry(conn).or_default();
                             match state.extender.extend(packet.seq) {
                                 Some(seq) => {
-                                    if let Some(ack) = packet.ack {
-                                        inbound.push((conn, Inbound::Ack(ack)));
+                                    if let Some(ack) = &packet.ack {
+                                        inbound.push((conn, Inbound::Ack(InlineAck::new(ack))));
                                     }
-                                    for report in packet.reports {
+                                    for report in &packet.reports {
                                         match state.control.get(&report.ghost) {
                                             Some(&entity) => proposals.push(Proposal {
                                                 conn,
@@ -782,31 +913,35 @@ fn run_io(
                 }
                 ingest_ns += start.elapsed().as_nanos() as u64;
             }
-            IoEvent::Outbound(batch) => {
-                for out in batch {
-                    let Some(conn) = out.conn else {
-                        continue;
-                    };
-                    let state = connections.entry(conn).or_default();
-                    state.control.extend(out.control.iter().copied());
-                    let downlink = &downlinks[conn.0 as usize % downlinks.len()];
-                    for bytes in out.lifecycle {
-                        metrics.sent += 1;
-                        let _ = downlink.send(Datagram {
-                            conn,
-                            channel: Channel::Lifecycle,
-                            bytes,
-                        });
+            IoEvent::Outbound(mut batch) => {
+                for out in &mut batch {
+                    if let Some(conn) = out.conn {
+                        let state = connections.entry(conn).or_default();
+                        state.control.extend(out.control.iter().copied());
+                        let downlink = &downlinks[conn.0 as usize % downlinks.len()];
+                        let transport_before = allocations(counter);
+                        for bytes in out.lifecycle_messages() {
+                            metrics.sent += 1;
+                            let _ = downlink.send(Datagram {
+                                conn,
+                                channel: Channel::Lifecycle,
+                                bytes: bytes.to_vec(),
+                            });
+                        }
+                        if let Some(bytes) = out.state_packet() {
+                            metrics.sent += 1;
+                            let _ = downlink.send(Datagram {
+                                conn,
+                                channel: Channel::State,
+                                bytes: bytes.to_vec(),
+                            });
+                        }
+                        transport += allocations(counter) - transport_before;
                     }
-                    if let Some(bytes) = out.state {
-                        metrics.sent += 1;
-                        let _ = downlink.send(Datagram {
-                            conn,
-                            channel: Channel::State,
-                            bytes,
-                        });
-                    }
+                    out.clear();
                 }
+                recyclers.outbound.put(batch);
+                metrics.transport_allocations += transport;
                 send_ns += start.elapsed().as_nanos() as u64;
             }
             IoEvent::Shutdown => break,
@@ -816,14 +951,16 @@ fn run_io(
         if tick != last_tick {
             // Hand this tick's batches over and close its metrics.
             if !proposals.is_empty() {
-                let batch = std::mem::take(&mut proposals);
+                let empty = recyclers.proposals.take().unwrap_or_default();
+                let batch = std::mem::replace(&mut proposals, empty);
                 let count = batch.len() as u64;
                 if let Err(TrySendError::Full(_)) = proposals_tx.try_send(batch) {
                     metrics.dropped_proposals += count;
                 }
             }
             if !inbound.is_empty() {
-                let batch = std::mem::take(&mut inbound);
+                let empty = recyclers.inbound.take().unwrap_or_default();
+                let batch = std::mem::replace(&mut inbound, empty);
                 let count = batch.len() as u64;
                 if let Err(TrySendError::Full(_)) = inbound_tx.try_send(batch) {
                     metrics.dropped_inbound += count;
@@ -835,7 +972,7 @@ fn run_io(
             send_ns = 0;
             last_tick = tick;
         }
-        metrics.allocations += allocations(counter) - allocations_before;
+        metrics.allocations += allocations(counter) - allocations_before - transport;
     }
     metrics
 }
