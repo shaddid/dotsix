@@ -6,6 +6,116 @@
 //! final view.
 
 pub mod budget;
+pub mod remote;
+pub mod report;
+
+/// Keeps Windows from throttling this process.
+///
+/// Windows 11 applies power throttling (EcoQoS) to processes it does not
+/// consider in the foreground, such as a child started without a console.
+/// A throttled server got about 1.4 cores and fell behind at 2,048 bots
+/// while the same binary started from a shell kept up (DR-004 follow-up).
+/// Opting out of execution-speed and timer-resolution throttling restores it.
+/// Does nothing on other platforms. Returns whether the call succeeded.
+pub fn opt_out_of_power_throttling() -> bool {
+    #[cfg(windows)]
+    {
+        power::opt_out()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Invariants: `SetProcessInformation` receives a pointer to a live,
+/// correctly sized `PROCESS_POWER_THROTTLING_STATE` for the duration of the
+/// call and the current process's pseudo-handle, which needs no closing.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod power {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+
+    pub fn opt_out() -> bool {
+        let mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            // Controlled bits left clear: throttling off.
+            StateMask: 0,
+        };
+        // SAFETY: see the module invariants.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            ) != 0
+        }
+    }
+}
+
+/// Counts heap allocations per thread, so the server can attribute them to
+/// phases (DR-003 evidence item 5).
+///
+/// Invariants: every call is forwarded unchanged to the system allocator. The
+/// only extra work is incrementing a thread-local counter, which is
+/// const-initialized and has no destructor, so it never allocates and is safe
+/// to touch at any point in a thread's life.
+#[allow(unsafe_code)]
+pub mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn bump() {
+        let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+    }
+
+    /// The calling thread's allocation count.
+    pub fn count() -> u64 {
+        COUNT.try_with(Cell::get).unwrap_or(0)
+    }
+
+    /// Forwards to [`System`] and counts allocations.
+    pub struct Counting;
+
+    // SAFETY: every method forwards its arguments unchanged to `System`, which
+    // upholds the `GlobalAlloc` contract; `bump` does not allocate.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            bump();
+            // SAFETY: the caller's contract for `alloc` is passed through.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract for `dealloc` is passed through.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            bump();
+            // SAFETY: the caller's contract for `alloc_zeroed` is passed through.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            bump();
+            // SAFETY: the caller's contract for `realloc` is passed through.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+}
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +124,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dotsix_bots::{Bot, BotStats};
+use dotsix_bots::{Bot, BotStats, Snapshot};
 use dotsix_protocol::ghost::GhostIndex;
 use dotsix_protocol::ids::{ConnectionId, EntityRef, WorldSessionEpoch};
 use dotsix_protocol::msg::{EntityKind, MotionState, SubscriptionRevision};
@@ -56,8 +166,8 @@ pub struct Scenario {
 pub struct Outcome {
     /// The server's measurements and final state.
     pub report: ServerReport,
-    /// Every bot, indexed by connection.
-    pub bots: Vec<Bot>,
+    /// What every bot held at the end, indexed by connection.
+    pub bots: Vec<Snapshot>,
     /// Bot counters, summed.
     pub bot_stats: BotStats,
     /// Time bot threads spent working rather than sleeping, summed: the
@@ -119,7 +229,8 @@ fn random_motion(rng: &mut Rng, center: [f32; 2], half_extent: f32) -> MotionSta
     }
 }
 
-fn population(scenario: &Scenario) -> Population {
+/// The scenario's initial entities.
+pub fn population(scenario: &Scenario) -> Population {
     let mut rng = Rng::new(scenario.seed);
     let extent = scenario.half_extent;
     // The hot spot is grid cell (0, 0): x and y in [0, 128).
@@ -149,11 +260,17 @@ fn population(scenario: &Scenario) -> Population {
     Population { players, npcs }
 }
 
-fn wait_ticks(server: &pipeline::ServerHandle, ticks: u64) {
+/// Waits until the server has started `ticks` more ticks.
+pub fn wait_ticks(server: &pipeline::ServerHandle, ticks: u64) {
     let target = server.tick() + ticks;
     while server.tick() < target {
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// The seed for connection `conn`'s bot.
+pub fn bot_seed(seed: u64, conn: u64) -> u64 {
+    seed ^ (conn + 1).wrapping_mul(0x9E37)
 }
 
 /// Runs a scenario to completion.
@@ -182,7 +299,7 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
                 Bot::new(
                     wire,
                     scenario.half_extent,
-                    scenario.seed ^ (conn as u64 + 1).wrapping_mul(0x9E37),
+                    bot_seed(scenario.seed, conn as u64),
                 )
             })
             .collect();
@@ -259,13 +376,13 @@ pub fn run(scenario: &Scenario) -> Result<Outcome, StartError> {
             slots[local * threads + thread_index] = Some(bot);
         }
     }
-    let bots: Vec<Bot> = slots
+    let bots: Vec<Snapshot> = slots
         .into_iter()
-        .map(|bot| bot.expect("every bot returned"))
+        .map(|bot| Snapshot::of(&bot.expect("every bot returned"), 0))
         .collect();
     let mut bot_stats = BotStats::default();
     for bot in &bots {
-        bot_stats.add(&bot.stats());
+        bot_stats.add(&bot.stats);
     }
     Ok(Outcome {
         report,
@@ -322,7 +439,14 @@ fn motion_close(a: &MotionState, b: &MotionState) -> bool {
 
 /// Compares every bot with the server's final state.
 pub fn verify(outcome: &Outcome) -> Verification {
-    let view = &outcome.report.final_view;
+    verify_snapshots(&outcome.report, &outcome.bots)
+}
+
+/// Compares bot snapshots, indexed by connection, with the server's final
+/// state. A connection without a snapshot counts every server binding as a
+/// mismatch.
+pub fn verify_snapshots(report: &ServerReport, bots: &[Snapshot]) -> Verification {
+    let view = &report.final_view;
     let mut slot_of: HashMap<EntityRef, u32> = HashMap::new();
     for slot in 0..view.slot_count() as u32 {
         if let Some(entity) = view.entity(slot) {
@@ -330,7 +454,9 @@ pub fn verify(outcome: &Outcome) -> Verification {
         }
     }
     let mut result = Verification::default();
-    for (client, bot) in outcome.report.clients.iter().zip(&outcome.bots) {
+    let missing = Snapshot::default();
+    for (index, client) in report.clients.iter().enumerate() {
+        let bot = bots.get(index).unwrap_or(&missing);
         result.releasing += client.releasing as u64;
         let server: HashMap<GhostIndex, (EntityRef, SubscriptionRevision)> = client
             .bindings
@@ -339,14 +465,14 @@ pub fn verify(outcome: &Outcome) -> Verification {
             .collect();
         result.pending += client.bindings.iter().filter(|b| !b.live).count() as u64;
         let mut seen = 0;
-        for (ghost, held) in bot.bindings() {
+        for &(ghost, held) in &bot.bindings {
             result.bindings += 1;
             if server.get(&ghost) != Some(&(held.entity, held.subscription)) {
                 result.binding_mismatches += 1;
                 continue;
             }
             seen += 1;
-            let motion = match bot.own() {
+            let motion = match bot.own {
                 Some((own, motion)) if own == ghost => motion,
                 _ => held.motion,
             };

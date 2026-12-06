@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use dotsix_protocol::ghost::{GhostIndex, GhostTable};
-use dotsix_protocol::ids::{AuthorityEpoch, EntityRef};
+use dotsix_protocol::ids::{AuthorityEpoch, EntityRef, WorldSessionEpoch};
 use dotsix_protocol::msg::{
     ClientLifecycle, ClientStatePacket, MotionReport, MotionState, ServerLifecycle, StateAck,
     StatePacket, SubscriptionRevision, WireConfig, WireMessage,
@@ -352,6 +352,195 @@ impl Bot {
     }
 }
 
+/// What a bot holds at the end of a run, in a form that crosses process
+/// boundaries: bots on another machine send it to the server, which compares
+/// it with its own final state (section 19.2).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    /// The bot's counters.
+    pub stats: BotStats,
+    /// The controlled ghost and the bot's own motion for it.
+    pub own: Option<(GhostIndex, MotionState)>,
+    /// Every bound ghost and what the bot holds for it.
+    pub bindings: Vec<(GhostIndex, Held)>,
+    /// Time the bot's thread spent on it, in microseconds: its share of the
+    /// load generator's CPU.
+    pub busy_us: u64,
+}
+
+/// A snapshot's bytes were malformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotError;
+
+impl core::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("malformed bot snapshot")
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+fn put_motion(out: &mut Vec<u8>, motion: &MotionState) {
+    for value in motion
+        .position
+        .iter()
+        .chain(&motion.rotation)
+        .chain(&motion.velocity)
+    {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], SnapshotError> {
+        let (head, rest) = self.0.split_first_chunk::<N>().ok_or(SnapshotError)?;
+        self.0 = rest;
+        Ok(*head)
+    }
+
+    fn u16(&mut self) -> Result<u16, SnapshotError> {
+        self.take().map(u16::from_le_bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32, SnapshotError> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64, SnapshotError> {
+        self.take().map(u64::from_le_bytes)
+    }
+
+    fn f32s<const N: usize>(&mut self) -> Result<[f32; N], SnapshotError> {
+        let mut out = [0.0; N];
+        for value in &mut out {
+            *value = f32::from_le_bytes(self.take()?);
+        }
+        Ok(out)
+    }
+
+    fn motion(&mut self) -> Result<MotionState, SnapshotError> {
+        Ok(MotionState {
+            position: self.f32s()?,
+            rotation: self.f32s()?,
+            velocity: self.f32s()?,
+        })
+    }
+}
+
+impl Snapshot {
+    /// Takes a snapshot of `bot`.
+    pub fn of(bot: &Bot, busy_us: u64) -> Self {
+        Self {
+            stats: bot.stats(),
+            own: bot.own(),
+            bindings: bot.bindings().collect(),
+            busy_us,
+        }
+    }
+
+    /// Encodes the snapshot (little-endian, fixed-width fields).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(80 + self.bindings.len() * 63);
+        let stats = &self.stats;
+        for value in [
+            stats.spawns,
+            stats.despawns,
+            stats.applied,
+            stats.rejected,
+            stats.superseded,
+            stats.decode_errors,
+            stats.protocol_errors,
+            self.busy_us,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        match &self.own {
+            Some((ghost, motion)) => {
+                out.push(1);
+                out.extend_from_slice(&ghost.0.to_le_bytes());
+                put_motion(&mut out, motion);
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.bindings.len() as u32).to_le_bytes());
+        for (ghost, held) in &self.bindings {
+            out.extend_from_slice(&ghost.0.to_le_bytes());
+            out.extend_from_slice(&held.entity.session.0.to_le_bytes());
+            out.extend_from_slice(&held.entity.number.to_le_bytes());
+            out.extend_from_slice(&held.subscription.0.to_le_bytes());
+            put_motion(&mut out, &held.motion);
+            match held.seq {
+                Some(seq) => {
+                    out.push(1);
+                    out.extend_from_slice(&seq.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    /// Decodes a snapshot written by [`Snapshot::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let mut reader = Reader(bytes);
+        let stats = BotStats {
+            spawns: reader.u64()?,
+            despawns: reader.u64()?,
+            applied: reader.u64()?,
+            rejected: reader.u64()?,
+            superseded: reader.u64()?,
+            decode_errors: reader.u64()?,
+            protocol_errors: reader.u64()?,
+        };
+        let busy_us = reader.u64()?;
+        let own = match reader.take::<1>()?[0] {
+            0 => None,
+            1 => Some((GhostIndex(reader.u16()?), reader.motion()?)),
+            _ => return Err(SnapshotError),
+        };
+        let count = reader.u32()? as usize;
+        // Each binding takes at least 58 bytes; reject counts the input cannot hold.
+        if count > reader.0.len() / 58 {
+            return Err(SnapshotError);
+        }
+        let mut bindings = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ghost = GhostIndex(reader.u16()?);
+            let entity = EntityRef {
+                session: WorldSessionEpoch(reader.u32()?),
+                number: reader.u64()?,
+            };
+            let subscription = SubscriptionRevision(reader.u32()?);
+            let motion = reader.motion()?;
+            let seq = match reader.take::<1>()?[0] {
+                0 => None,
+                1 => Some(reader.u64()?),
+                _ => return Err(SnapshotError),
+            };
+            bindings.push((
+                ghost,
+                Held {
+                    entity,
+                    subscription,
+                    motion,
+                    seq,
+                },
+            ));
+        }
+        if !reader.0.is_empty() {
+            return Err(SnapshotError);
+        }
+        Ok(Self {
+            stats,
+            own,
+            bindings,
+            busy_us,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +640,61 @@ mod tests {
         bot.on_lifecycle(&[0xFF]);
         assert_eq!(bot.stats().protocol_errors, 2);
         assert_eq!(bot.stats().decode_errors, 1);
+    }
+
+    #[test]
+    fn snapshots_round_trip() {
+        let motion = MotionState {
+            position: [1.5, -2.25, 3.0],
+            rotation: [0.0, 0.0, 0.6, 0.8],
+            velocity: [0.5, 0.0, -1.0],
+        };
+        let snapshot = Snapshot {
+            stats: BotStats {
+                spawns: 9,
+                despawns: 4,
+                applied: 1_000,
+                rejected: 3,
+                superseded: 2,
+                decode_errors: 0,
+                protocol_errors: 1,
+            },
+            own: Some((GhostIndex(5), motion)),
+            bindings: vec![
+                (
+                    GhostIndex(5),
+                    Held {
+                        entity: EntityRef {
+                            session: WorldSessionEpoch(3),
+                            number: 77,
+                        },
+                        subscription: SubscriptionRevision(2),
+                        motion,
+                        seq: None,
+                    },
+                ),
+                (
+                    GhostIndex(900),
+                    Held {
+                        entity: EntityRef {
+                            session: WorldSessionEpoch(3),
+                            number: u64::MAX,
+                        },
+                        subscription: SubscriptionRevision(1),
+                        motion,
+                        seq: Some(123_456),
+                    },
+                ),
+            ],
+            busy_us: 42,
+        };
+        let bytes = snapshot.to_bytes();
+        assert_eq!(Snapshot::from_bytes(&bytes), Ok(snapshot));
+        for cut in 0..bytes.len() {
+            assert_eq!(Snapshot::from_bytes(&bytes[..cut]), Err(SnapshotError));
+        }
+        let mut long = bytes;
+        long.push(0);
+        assert_eq!(Snapshot::from_bytes(&long), Err(SnapshotError));
     }
 }
