@@ -234,6 +234,14 @@ dependencies = [
 name = "dotsix-bots"
 version = "0.0.0"
 dependencies = [
+ "dotsix-client-core",
+ "dotsix-protocol",
+]
+
+[[package]]
+name = "dotsix-client-core"
+version = "0.0.0"
+dependencies = [
  "dotsix-protocol",
 ]
 

@@ -948,8 +948,8 @@ impl ClientSlot {
     /// field codes from `cache`, which must be updated for `view`.
     pub fn encode(&mut self, view: &TickView, cache: &EncodeCache, config: &ReplicationConfig) {
         let wire = &config.wire;
-        // Sequence number and a two-byte entry count.
-        let header_bits = 16 + 16;
+        // Sequence number, tick, and a two-byte entry count.
+        let header_bits = 16 + 16 + 16;
         let mut budget = config.packet_budget_bits.saturating_sub(header_bits) as u32;
 
         self.entries.clear();
@@ -1008,9 +1008,13 @@ impl ClientSlot {
         // Allocate a packet-sized buffer once; recycled buffers keep it.
         buffer.reserve(config.packet_budget_bits / 8 + 8);
         let mut writer = BitWriter::reuse(buffer);
-        if let Err(error) =
-            encode_prepared_state(&mut writer, wire, self.next_seq as u16, &self.entries)
-        {
+        if let Err(error) = encode_prepared_state(
+            &mut writer,
+            wire,
+            self.next_seq as u16,
+            view.tick() as u16,
+            &self.entries,
+        ) {
             panic!("server produced an unencodable state packet: {error}");
         }
         let bytes = writer.finish();

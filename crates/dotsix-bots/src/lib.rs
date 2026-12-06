@@ -1,22 +1,30 @@
 //! Headless dotsix clients (plan section 19.2).
 //!
-//! A [`Bot`] speaks the real protocol: it applies spawn, despawn, control, and
-//! state messages, acknowledges what it retained, and reports motion for the
-//! entity it controls. It checks protocol rules as it goes and counts every
-//! violation, so load tests double as correctness tests.
+//! A [`Bot`] is a [`Session`] from `dotsix-client-core`, the same code a game
+//! client runs, with a wandering character in place of an engine and a
+//! player. It checks protocol rules as it goes and counts every violation,
+//! so load tests double as correctness tests. It also samples interpolation
+//! for every remote entity, so load tests show whether update rates leave
+//! gaps a client would see.
 
-use std::collections::VecDeque;
+use std::time::Instant;
 
-use dotsix_protocol::ghost::{GhostIndex, GhostTable};
-use dotsix_protocol::ids::{AuthorityEpoch, EntityRef, WorldSessionEpoch};
-use dotsix_protocol::msg::{
-    ClientLifecycle, ClientStatePacket, MotionReport, MotionState, ServerLifecycle, StateAck,
-    StatePacket, SubscriptionRevision, WireConfig, WireMessage,
-};
-use dotsix_protocol::seq::SeqExtender;
+use dotsix_client_core::{Event, Session, SessionStats, Timing};
+use dotsix_protocol::ghost::GhostIndex;
+use dotsix_protocol::ids::{EntityRef, WorldSessionEpoch};
+use dotsix_protocol::msg::{MotionState, SubscriptionRevision, WireConfig};
 
-/// State packets remembered for acknowledgment.
-const ACK_WINDOW: usize = 64;
+pub use dotsix_client_core::Held;
+
+/// Ticks between interpolation samples of remote players, to keep the load
+/// generator's own cost down.
+const SAMPLE_EVERY: u64 = 8;
+
+/// Model of player characters in the benchmark scenarios. Only players are
+/// sampled for interpolation: they move every tick at the source, as real
+/// entities do, while the synthetic NPC workload moves each NPC in bursts
+/// about once a second, which no update rate could interpolate.
+const PLAYER_MODEL: u32 = 0;
 
 /// Counters for one bot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +44,12 @@ pub struct BotStats {
     /// Messages that broke a protocol rule, such as a spawn on a bound index
     /// or a despawn for another binding. Must stay 0 against a correct server.
     pub protocol_errors: u64,
+    /// Remote players sampled for drawing.
+    pub sampled: u64,
+    /// Samples past the entity's newest state, predicted from velocity.
+    pub extrapolated: u64,
+    /// Samples past the extrapolation limit, held in place.
+    pub stale: u64,
 }
 
 impl BotStats {
@@ -48,28 +62,21 @@ impl BotStats {
         self.superseded += other.superseded;
         self.decode_errors += other.decode_errors;
         self.protocol_errors += other.protocol_errors;
+        self.sampled += other.sampled;
+        self.extrapolated += other.extrapolated;
+        self.stale += other.stale;
     }
-}
 
-/// What a bot holds for one bound ghost.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Held {
-    /// The bound entity.
-    pub entity: EntityRef,
-    /// The binding's subscription revision.
-    pub subscription: SubscriptionRevision,
-    /// The newest state applied.
-    pub motion: MotionState,
-    /// Extended sequence of the packet that state came from, or `None` while
-    /// the bot holds only the spawn record's initial state.
-    pub seq: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Own {
-    ghost: GhostIndex,
-    subscription: SubscriptionRevision,
-    epoch: AuthorityEpoch,
+    fn with_session(mut self, session: SessionStats) -> Self {
+        self.spawns = session.spawns;
+        self.despawns = session.despawns;
+        self.applied = session.applied;
+        self.rejected = session.rejected;
+        self.superseded = session.superseded;
+        self.decode_errors = session.decode_errors;
+        self.protocol_errors = session.protocol_errors;
+        self
+    }
 }
 
 /// Small seeded generator (SplitMix64).
@@ -93,31 +100,25 @@ impl Rng {
 /// One headless client.
 #[derive(Debug, Clone)]
 pub struct Bot {
-    config: WireConfig,
-    table: GhostTable,
-    held: Vec<Option<Held>>,
-    extender: SeqExtender,
-    own: Option<Own>,
+    session: Session,
+    origin: Instant,
     motion: MotionState,
     moving: bool,
     half_extent: f32,
-    recent: VecDeque<u64>,
-    report_seq: u16,
+    ticks: u64,
     rng: Rng,
-    stats: BotStats,
+    sampling: BotStats,
+    /// Whether each ghost is bound to a player character.
+    players: Vec<bool>,
 }
 
 impl Bot {
     /// A bot for a connection with `config`. Its character wanders within
     /// `|x|, |y| <= half_extent` once the server grants it control.
     pub fn new(config: WireConfig, half_extent: f32, seed: u64) -> Self {
-        let capacity = config.ghost_capacity;
         Self {
-            config,
-            table: GhostTable::new(capacity).expect("ghost capacity is at least 1"),
-            held: vec![None; usize::from(capacity)],
-            extender: SeqExtender::new(),
-            own: None,
+            session: Session::new(config, Timing::provisional()),
+            origin: Instant::now(),
             motion: MotionState {
                 position: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],
@@ -125,16 +126,22 @@ impl Bot {
             },
             moving: true,
             half_extent,
-            recent: VecDeque::with_capacity(ACK_WINDOW),
-            report_seq: 0,
+            // Spread sampling across ticks.
+            ticks: seed,
             rng: Rng(seed),
-            stats: BotStats::default(),
+            sampling: BotStats::default(),
+            players: vec![false; usize::from(config.ghost_capacity)],
         }
     }
 
     /// Counters so far.
     pub fn stats(&self) -> BotStats {
-        self.stats
+        self.sampling.with_session(self.session.stats())
+    }
+
+    /// The client session.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     /// Starts or stops the bot's character moving.
@@ -147,189 +154,76 @@ impl Bot {
 
     /// The controlled ghost and the bot's own motion for it, once granted.
     pub fn own(&self) -> Option<(GhostIndex, MotionState)> {
-        self.own.map(|own| (own.ghost, self.motion))
+        self.session.own()
     }
 
     /// Every bound ghost and what the bot holds for it.
     pub fn bindings(&self) -> impl Iterator<Item = (GhostIndex, Held)> + '_ {
-        self.held
-            .iter()
-            .enumerate()
-            .filter_map(|(index, held)| held.map(|held| (GhostIndex(index as u16), held)))
+        self.session.bindings()
     }
 
-    /// Handles a lifecycle datagram and returns the reply to send, if any.
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+
+    /// Handles a lifecycle message and returns the reply to send, if any.
     pub fn on_lifecycle(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
-        let message = match ServerLifecycle::from_bytes(bytes, &self.config) {
-            Ok(message) => message,
-            Err(_) => {
-                self.stats.decode_errors += 1;
-                return None;
-            }
-        };
-        let reply = match message {
-            ServerLifecycle::Spawn(spawn) => {
-                // One sequence space for bindings and state packets.
-                let Some(active_from) = self.extender.extend(spawn.active_from) else {
-                    self.stats.protocol_errors += 1;
-                    return None;
-                };
-                if self
-                    .table
-                    .bind(spawn.ghost, spawn.entity, active_from)
-                    .is_err()
-                {
-                    self.stats.protocol_errors += 1;
-                    return None;
+        let reply = self.session.on_lifecycle(bytes);
+        // No engine: the bot only notes players and takes control.
+        while let Some(event) = self.session.next_event() {
+            match event {
+                Event::Spawned { ghost, model, .. } => {
+                    self.players[usize::from(ghost.0)] = model == PLAYER_MODEL;
                 }
-                self.held[usize::from(spawn.ghost.0)] = Some(Held {
-                    entity: spawn.entity,
-                    subscription: spawn.subscription,
-                    motion: spawn.initial,
-                    seq: None,
-                });
-                self.stats.spawns += 1;
-                ClientLifecycle::SpawnReady {
-                    ghost: spawn.ghost,
-                    subscription: spawn.subscription,
-                }
-            }
-            ServerLifecycle::Despawn(despawn) => {
-                let slot = &mut self.held[usize::from(despawn.ghost.0)];
-                if slot.map(|held| held.subscription) != Some(despawn.subscription) {
-                    self.stats.protocol_errors += 1;
-                    return None;
-                }
-                *slot = None;
-                if self.table.unbind(despawn.ghost).is_err() {
-                    self.stats.protocol_errors += 1;
-                }
-                if self.own.is_some_and(|own| own.ghost == despawn.ghost) {
-                    self.own = None;
-                }
-                self.stats.despawns += 1;
-                ClientLifecycle::DespawnAck {
-                    ghost: despawn.ghost,
-                    subscription: despawn.subscription,
-                }
-            }
-            ServerLifecycle::Control(grant) => {
-                match self.held[usize::from(grant.ghost.0)] {
-                    Some(held) if held.subscription == grant.subscription => {
-                        self.own = Some(Own {
-                            ghost: grant.ghost,
-                            subscription: grant.subscription,
-                            epoch: grant.epoch,
-                        });
-                        self.motion = held.motion;
-                        if !self.moving {
-                            self.motion.velocity = [0.0; 3];
-                        }
+                Event::ControlGranted { motion, .. } => {
+                    self.motion = motion;
+                    if !self.moving {
+                        self.motion.velocity = [0.0; 3];
                     }
-                    _ => self.stats.protocol_errors += 1,
                 }
-                return None;
+                Event::Despawned { .. } | Event::ControlLost { .. } => {}
             }
-        };
-        Some(
-            reply
-                .to_bytes(&self.config)
-                .expect("lifecycle replies always encode"),
-        )
+        }
+        reply
     }
 
-    /// Handles a state datagram.
+    /// Handles a state datagram, arriving now.
     pub fn on_state(&mut self, bytes: &[u8]) {
-        let packet = match StatePacket::from_bytes(bytes, &self.config) {
-            Ok(packet) => packet,
-            Err(_) => {
-                self.stats.decode_errors += 1;
-                return;
-            }
-        };
-        let Some(seq) = self.extender.extend(packet.seq) else {
-            self.stats.rejected += packet.entries.len() as u64;
-            return;
-        };
-        for entry in &packet.entries {
-            let Some(entity) = self.table.resolve(entry.ghost, seq) else {
-                self.stats.rejected += 1;
-                continue;
-            };
-            let Some(held) = self.held[usize::from(entry.ghost.0)].as_mut() else {
-                self.stats.protocol_errors += 1;
-                continue;
-            };
-            if held.entity != entity {
-                self.stats.protocol_errors += 1;
-                continue;
-            }
-            if self.own.is_some_and(|own| own.ghost == entry.ghost) {
-                // The server never echoes the controlled entity back.
-                self.stats.protocol_errors += 1;
-                continue;
-            }
-            if held.seq.is_some_and(|held_seq| seq <= held_seq) {
-                self.stats.superseded += 1;
-                continue;
-            }
-            if let Some(position) = entry.position {
-                held.motion.position = position;
-            }
-            if let Some(rotation) = entry.rotation {
-                held.motion.rotation = rotation;
-            }
-            if let Some(velocity) = entry.velocity {
-                held.motion.velocity = velocity;
-            }
-            held.seq = Some(seq);
-            self.stats.applied += 1;
-        }
-        // Acknowledge only after applying (section 9.2).
-        if self.recent.len() == ACK_WINDOW {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(seq);
+        let now = self.now();
+        self.session.on_state(bytes, now);
     }
 
     /// Advances the bot's character by `dt` seconds and returns its uplink
     /// state datagram: an acknowledgment plus a motion report.
     pub fn tick(&mut self, dt: f32) -> Option<Vec<u8>> {
-        let ack = StateAck::from_received(
-            self.recent.make_contiguous(),
-            usize::from(self.config.max_ack_blocks),
-        );
-        let mut reports = Vec::new();
-        if let Some(own) = self.own {
+        if self.session.own().is_some() {
             if self.moving {
                 self.wander(dt);
             }
-            reports.push(MotionReport {
-                ghost: own.ghost,
-                epoch: own.epoch,
-                motion: self.motion,
-            });
-            // Keep what the bot holds for its own ghost equal to what it reports.
-            if let Some(held) = self.held[usize::from(own.ghost.0)].as_mut()
-                && held.subscription == own.subscription
-            {
-                held.motion = self.motion;
+            self.session.set_own_motion(self.motion);
+        }
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(SAMPLE_EVERY) {
+            self.sample();
+        }
+        self.session.uplink()
+    }
+
+    /// Samples every remote player as a client would draw it now.
+    fn sample(&mut self) {
+        let now = self.now();
+        let session = &self.session;
+        let stats = &mut self.sampling;
+        for (ghost, _) in session.bindings() {
+            if !self.players[usize::from(ghost.0)] {
+                continue;
+            }
+            if let Some(sample) = session.sample(ghost, now) {
+                stats.sampled += 1;
+                stats.extrapolated += u64::from(sample.extrapolated);
+                stats.stale += u64::from(sample.stale);
             }
         }
-        if ack.is_none() && reports.is_empty() {
-            return None;
-        }
-        let packet = ClientStatePacket {
-            seq: self.report_seq,
-            ack,
-            reports,
-        };
-        self.report_seq = self.report_seq.wrapping_add(1);
-        Some(
-            packet
-                .to_bytes(&self.config)
-                .expect("bot packets always encode"),
-        )
     }
 
     fn wander(&mut self, dt: f32) {
@@ -442,7 +336,7 @@ impl Snapshot {
 
     /// Encodes the snapshot (little-endian, fixed-width fields).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(80 + self.bindings.len() * 63);
+        let mut out = Vec::with_capacity(104 + self.bindings.len() * 63);
         let stats = &self.stats;
         for value in [
             stats.spawns,
@@ -452,6 +346,9 @@ impl Snapshot {
             stats.superseded,
             stats.decode_errors,
             stats.protocol_errors,
+            stats.sampled,
+            stats.extrapolated,
+            stats.stale,
             self.busy_us,
         ] {
             out.extend_from_slice(&value.to_le_bytes());
@@ -493,6 +390,9 @@ impl Snapshot {
             superseded: reader.u64()?,
             decode_errors: reader.u64()?,
             protocol_errors: reader.u64()?,
+            sampled: reader.u64()?,
+            extrapolated: reader.u64()?,
+            stale: reader.u64()?,
         };
         let busy_us = reader.u64()?;
         let own = match reader.take::<1>()?[0] {
@@ -544,8 +444,11 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dotsix_protocol::ids::WorldSessionEpoch;
-    use dotsix_protocol::msg::{ControlGrant, EntityKind, SpawnRecord, StateEntry};
+    use dotsix_protocol::ids::AuthorityEpoch;
+    use dotsix_protocol::msg::{
+        ClientStatePacket, ControlGrant, EntityKind, ServerLifecycle, SpawnRecord, StateEntry,
+        StatePacket, WireMessage,
+    };
 
     fn config() -> WireConfig {
         WireConfig::provisional(WorldSessionEpoch(1), 64)
@@ -582,6 +485,7 @@ mod tests {
         assert!(bot.on_lifecycle(&spawn(3, 9, 1, 0)).is_some());
         let packet = StatePacket {
             seq: 0,
+            tick: 0,
             entries: vec![StateEntry {
                 ghost: GhostIndex(3),
                 position: None,
@@ -658,6 +562,9 @@ mod tests {
                 superseded: 2,
                 decode_errors: 0,
                 protocol_errors: 1,
+                sampled: 500,
+                extrapolated: 20,
+                stale: 1,
             },
             own: Some((GhostIndex(5), motion)),
             bindings: vec![

@@ -174,6 +174,7 @@ impl Server {
         entries.sort_by_key(|entry| entry.ghost);
         let packet = StatePacket {
             seq: self.next_seq as u16,
+            tick: tick as u16,
             entries,
         };
         self.sent.insert(self.next_seq);

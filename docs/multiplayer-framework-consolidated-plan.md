@@ -581,6 +581,8 @@ Use timestamped interpolation with an adaptive, bounded delay based on send rate
 
 Evaluate Hermite interpolation for vehicles when velocity is reliable. Cap extrapolation by entity type and uncertainty; 250 ms is an experiment, not permission to move blindly through obstacles. On prolonged loss, mark stale state and enter the documented fallback.
 
+**Status (2026-12-06).** `dotsix-client-core` implements remote motion without an engine. State packets carry the low 16 bits of their server tick, extended on the client like sequence numbers, so interpolation follows server time even when an entity is not sent every tick. The clock takes the fastest arrival as its baseline and lets it rise slowly; jitter is the average lateness beyond it. The delay is 100 ms plus twice the jitter, at most 300 ms, plus each entity's own average gap between updates beyond one tick, so entities on reduced rates (section 8.4) are drawn from real states rather than guessed. Pedestrians blend linearly, vehicles along Hermite curves from their velocities, rotations by normalized blending along the shorter arc. Past the newest state, a moving entity is extrapolated for at most 250 ms, then held and reported stale for the engine adapter's fallback. All values are starting points. The headless bots run the same code: across the benchmark sweeps, up to 8,192 players on one map and over real sockets, remote players needed extrapolation in 0.1–0.2% of samples and were never stale (section 19.2). Local prediction, corrections, and controller handoff need the engine and come with the stand-in client.
+
 Remote entities need a tested collision mode. A purely kinematic visual proxy does not produce correct two-way impacts with a local vehicle, and simply blending its position does not fix that. Engine behavior decides whether a particular remote mode is usable.
 
 ### 11.3 Vehicle interactions are an early research gate
@@ -1012,6 +1014,8 @@ At 16,384 on the design map, every client is at its 256-entity budget. The edge 
 | Hot spot, 2,048, real sockets | 44 kbps | 34.9 → 38.5 µs | all pass |
 
 Design map 16,384 is unchanged: still not consistent, for the reason above.
+
+**Client-side interpolation (2026-12-06, section 11.2).** The bots now run `dotsix-client-core` and sample every remote player every 8th tick as a client would draw it. Synthetic NPCs are left out, because the workload moves each one in bursts about once a second. Remote players were extrapolated past their newest state in 0.10–0.21% of samples and never went stale, in every run: dispersed 256–2,048, the 2,048 hot spot, the design map at 4,096 and 8,192, and the real-socket 2,048 hot spot. So the reduced rates of section 8.4 leave no gaps a client would see at the provisional 100 ms delay. The 16-bit tick stamp added to state packets costs 2 bytes per packet, about 0.5 kbps per player; every budget still passes.
 
 Gaps, in order of closure:
 

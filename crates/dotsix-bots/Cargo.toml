@@ -10,6 +10,7 @@ publish.workspace = true
 # Bots depend only on the protocol, never on the server, so they can run on
 # separate machines (section 19.2).
 [dependencies]
+dotsix-client-core = { path = "../dotsix-client-core" }
 dotsix-protocol = { path = "../dotsix-protocol" }
 
 [lints]
