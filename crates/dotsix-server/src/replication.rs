@@ -43,6 +43,32 @@ pub struct ReplicationConfig {
     pub packet_budget_bits: usize,
     /// Sent state packets remembered for acknowledgment (DR-003).
     pub sent_window: usize,
+    /// Reduced update rates by distance (section 8.4, L1): an entity farther
+    /// than a tier's distance is sent at most every `period` ticks; the last
+    /// matching tier wins. Nearer entities, and the client's own, are sent
+    /// every tick (L0).
+    pub rate_tiers: [RateTier; 2],
+}
+
+/// One reduced-rate tier (section 8.4, L1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateTier {
+    /// Entities farther than this horizontal distance use the tier.
+    pub beyond: f32,
+    /// Ticks between updates.
+    pub period: u8,
+}
+
+impl ReplicationConfig {
+    /// Ticks between updates for an entity at this squared distance.
+    pub fn period_at(&self, distance_squared: f32) -> u8 {
+        self.rate_tiers
+            .iter()
+            .filter(|tier| distance_squared > tier.beyond * tier.beyond)
+            .map(|tier| tier.period.max(1))
+            .next_back()
+            .unwrap_or(1)
+    }
 }
 
 impl ReplicationConfig {
@@ -60,6 +86,17 @@ impl ReplicationConfig {
             max_spawns_per_tick: 16,
             packet_budget_bits: 1_162 * 8,
             sent_window: 64,
+            // Starting points, to be tuned against real clients' interpolation.
+            rate_tiers: [
+                RateTier {
+                    beyond: 75.0,
+                    period: 2,
+                },
+                RateTier {
+                    beyond: 150.0,
+                    period: 4,
+                },
+            ],
         }
     }
 }
@@ -292,6 +329,8 @@ struct Ghost {
     acked: Tick,
     /// Position of the ghost index in `ClientSlot::order`.
     order_pos: u16,
+    /// Ticks between state updates, from distance (section 8.4).
+    period: u8,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -577,6 +616,7 @@ impl ClientSlot {
             // The spawn carries the state as of this view.
             acked: view.tick(),
             order_pos: self.order.len() as u16,
+            period: self.period_of(view, slot, config),
         });
         self.order.push(ghost.0);
         self.stats.spawns += 1;
@@ -667,11 +707,22 @@ impl ClientSlot {
                 self.despawn(GhostIndex(ghost), DespawnReason::StreamOut, config);
             }
             self.to_spawn.clear();
-            for &(_, slot) in &self.wanted {
-                if let Some(entity) = view.entity(slot)
-                    && self.ghosts.index_of(entity).is_none()
-                {
-                    self.to_spawn.push_back(slot);
+            for &(distance_squared, slot) in &self.wanted {
+                let Some(entity) = view.entity(slot) else {
+                    continue;
+                };
+                match self.ghosts.index_of(entity) {
+                    // Rates follow distance as of each refresh.
+                    Some(ghost) => {
+                        if let Some(bound) = &mut self.bound[usize::from(ghost.0)] {
+                            bound.period = if slot == own_slot {
+                                1
+                            } else {
+                                config.period_at(distance_squared)
+                            };
+                        }
+                    }
+                    None => self.to_spawn.push_back(slot),
                 }
             }
         }
@@ -688,6 +739,22 @@ impl ClientSlot {
             }
             spawned += 1;
         }
+    }
+
+    /// Ticks between state updates for `slot`, from its distance to this
+    /// client's own entity; every tick for the own entity or without one.
+    fn period_of(&self, view: &TickView, slot: u32, config: &ReplicationConfig) -> u8 {
+        let Some(own_slot) = self.own_slot(view) else {
+            return 1;
+        };
+        if own_slot == slot {
+            return 1;
+        }
+        let center = view.motion(own_slot).position;
+        let position = view.motion(slot).position;
+        let dx = position[0] - center[0];
+        let dy = position[1] - center[1];
+        config.period_at(dx * dx + dy * dy)
     }
 
     fn own_slot(&self, view: &TickView) -> Option<u32> {
@@ -716,6 +783,12 @@ impl ClientSlot {
                 continue;
             };
             if bound.phase != Phase::Live || bound.entity == self.own {
+                continue;
+            }
+            // Reduced-rate entities take turns, staggered by ghost index.
+            if bound.period > 1
+                && !(view.tick() + index as u64).is_multiple_of(u64::from(bound.period))
+            {
                 continue;
             }
             let changed = view.changed(bound.slot);
@@ -837,6 +910,28 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(out.state_packet(), None);
         assert_eq!(out.lifecycle.capacity(), capacity);
+    }
+
+    #[test]
+    fn update_period_follows_distance_tiers() {
+        let config =
+            ReplicationConfig::provisional(WireConfig::provisional(WorldSessionEpoch(1), 1_024));
+        let period = |distance: f32| config.period_at(distance * distance);
+        assert_eq!(period(0.0), 1);
+        assert_eq!(period(75.0), 1);
+        assert_eq!(period(75.1), 2);
+        assert_eq!(period(150.0), 2);
+        assert_eq!(period(150.1), 4);
+        assert_eq!(period(250.0), 4);
+        let flat = ReplicationConfig {
+            rate_tiers: [RateTier {
+                beyond: 0.0,
+                period: 0,
+            }; 2],
+            ..config
+        };
+        // A zero period means every tick, never "never".
+        assert_eq!(flat.period_at(100.0), 1);
     }
 
     #[test]

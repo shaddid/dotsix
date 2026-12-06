@@ -397,6 +397,8 @@ Rules:
 - Large planned events (concerts, races, rallies) use an event instance: participants at L0/L1 and the audience at L2/L3.
 - If F1 shows the engine cannot support L2 proxies, the client budget and density caps shrink accordingly. That is a measured product limit, not a hidden failure.
 
+**Status (2026-12-06).** L1 by distance is implemented (`ReplicationConfig::rate_tiers`). Entities within 75 m are sent every tick, those within 150 m every 2nd tick, and those beyond every 4th, staggered by ghost index so each tick carries a similar share. The client's own entity is always sent every tick. The protocol does not change: unsent changes stay unacknowledged and go out on the entity's next turn. The tiers are starting points, to be tuned against real clients' interpolation. Results are in section 19.2. The protected interaction set, L2 proxies, L3 aggregates, and density admission are not implemented yet.
+
 ## 9. Replication protocol and transport
 
 ### 9.1 Transport selection and channels
@@ -977,6 +979,18 @@ Routed through a VPN tunnel instead, the same 1,024-player run lost about 10% of
 - **With real sockets, 8,192 players could not be measured on one machine.** The server and 8,192 bots together held the machine at 88–99% CPU, half of it kernel time on loopback UDP. The bots fell behind, and the server resent unacknowledged state. A real-socket run at that size needs a separate bot machine of about 10 cores and 600 Mbps.
 
 So regional multi-process simulation (section 17.3, F8) is not needed below about 16,000 spread-out players. What limits one map first is per-client density, and section 8.4 covers that.
+
+**With L1 update rates by distance (2026-12-06, section 8.4).** Same machine and runs:
+
+| Run | Downstream per player | CPU per player per tick | Result |
+|---|---:|---:|---|
+| Design map, 4,096 | 100 → 44 kbps | 11.4 → 8.8 µs | all pass |
+| Design map, 8,192 | 142 → 70 kbps | 17.7 → 13.0 µs | all pass (was over the downstream budget) |
+| Design map, 16,384 | 53 → 73–82 kbps | 19.3 → 16.4 µs | views skipped 22% → 0.3–0.8%; still not consistent |
+| Dispersed, 2,048 | 59 → 27 kbps | 7.4 µs | all pass |
+| Hot spot, 2,048 | → 40 kbps | 8.4 µs | all pass |
+
+At 16,384 on the design map, every client is at its 256-entity budget. The edge of each nearest-256 set keeps changing, so a few hundred of 4.1 million bindings are still in flight when the run ends (364 spawns and 350 releases pending, 75 motion mismatches, nothing missing). Past that point, entities beyond the budget need L2 proxies or density admission (section 8.4), not faster encoding. On one map, a single process now carries 8,192 players within every budget.
 
 Gaps, in order of closure:
 
