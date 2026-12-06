@@ -956,11 +956,12 @@ Every run had every bot connected and consistent, no overruns or skipped views, 
 
 Routed through a VPN tunnel instead, the same 1,024-player run lost about 10% of the server's packets: the tunnel interface's 500-packet queue overflowed. The server sends each tick's packets in one burst, about one per player, and a software tunnel drains them more slowly than they arrive. Large runs should use a direct path. The server should also pace each tick's sends over a few milliseconds instead of bursting them (section 9.1 allows several paced datagrams per tick), so shallow queues on players' paths do not drop them.
 
+*Done:* the `quinn-proto` driver now paces (`Driver::set_pacing`). After each tick's flush, it releases 16 connections at once and the rest at an even rate over the window. Each connection's messages stay in the driver until its turn; otherwise an incoming packet would send them early. Replies to incoming packets and timers are never delayed. The harness paces over 10 ms, a third of a tick. Through a deliberately shallow bottleneck (a 500-packet queue drained at about three times the average rate), 1,024 players lost 19–20% of the server's packets without pacing, 1.6–4% at 8 ms, 0.7–0.8% at 10 ms, and 0.65% at 12 ms. Every run stayed consistent. Without a bottleneck, pacing cost no measurable CPU at 2,048 players on Windows or Linux. Pacing delays the last connections' state by up to the window.
+
 Gaps, in order of closure:
 
 - Bots on a separate machine have reached 2,048 players across the internet, from one connection (above). The 2,048-player nightly and weekly 2× runs still need the reference-class self-hosted runner. Until it is registered, the nightly sweep covers 1,024 players.
 - On Linux, socket receive buffers are capped by `net.core.rmem_max` (208 KiB by default), below the 8 MiB the transport requests. The harness warns about it. Host setup must raise the cap.
-- Each tick's packets leave in one burst; pacing them within the tick is not implemented yet.
 - Workloads are still uniform movement. Hot spots run locally. Convoys, join and leave waves, mass disconnects, and loss profiles through the transport benchmark's relay come next.
 
 ## 20. Implementation milestones and exit criteria

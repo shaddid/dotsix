@@ -12,6 +12,9 @@
 //!   --max-handshakes H   handshakes admitted at once (default 128)
 //!   --cert PATH          where to write the certificate (default: temp dir)
 //!   --driver D           proto (quinn-proto on the I/O threads, default) or async
+//!   --pace-ms MS         spread each tick's sends over MS milliseconds (proto
+//!                        driver; default 10, a third of a tick; 0 sends them
+//!                        at once)
 //!   --check              exit with status 1 if a budget fails or a bot is missing
 //!   --summary PATH       append the Markdown report to PATH
 //!
@@ -316,7 +319,11 @@ fn server(args: &Args) -> Result<bool, Error> {
         welcome: Control::Welcome(welcome).to_bytes(),
     };
     let (mut net, addresses, certificate, receive_buffer) = if proto {
-        let bound = Drivers::bind(options, sink)?;
+        let mut bound = Drivers::bind(options, sink)?;
+        let pace = Duration::from_secs_f64(args.get::<f64>("--pace-ms", 10.0)? / 1_000.0);
+        for driver in &mut bound.drivers {
+            driver.set_pacing(Some(pace));
+        }
         let status = bound.status();
         let stop = Arc::new(AtomicBool::new(false));
         let running = drive_in_background(bound.drivers, &stop, &early);

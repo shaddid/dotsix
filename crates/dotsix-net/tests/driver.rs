@@ -1,6 +1,7 @@
 //! The quinn-proto driver on loopback, with the async client: hello and
 //! welcome, every channel in both directions, misrouted ids refused,
-//! control broadcasts, and close.
+//! control broadcasts, and close. Endpoint 1 paces its sends, endpoint 0
+//! does not.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,10 +50,16 @@ fn run(mut driver: Driver, received: mpsc::Sender<Message>, stop: Arc<AtomicBool
     let (commands, queue) = mpsc::channel::<Message>();
     let handle = thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
+            // Flush only after sending, as the pipeline does once a tick, so
+            // control messages queued by `wait` must leave without a flush.
+            let mut sent = false;
             while let Ok((conn, channel, bytes)) = queue.try_recv() {
                 driver.send(conn, channel, &bytes);
+                sent = true;
             }
-            driver.flush();
+            if sent {
+                driver.flush();
+            }
             driver.wait(Duration::from_millis(5), &mut |conn, channel, bytes| {
                 let _ = received.send((conn, channel, bytes.to_vec()));
             });
@@ -102,7 +109,13 @@ fn driver_serves_every_channel() {
     let (received_tx, received) = mpsc::channel::<Message>();
     let running: Vec<Running> = drivers
         .into_iter()
-        .map(|driver| run(driver, received_tx.clone(), Arc::clone(&stop)))
+        .enumerate()
+        .map(|(index, mut driver)| {
+            if index == 1 {
+                driver.set_pacing(Some(Duration::from_millis(20)));
+            }
+            run(driver, received_tx.clone(), Arc::clone(&stop))
+        })
         .collect();
 
     let (client_sink, client_events) = sink();
